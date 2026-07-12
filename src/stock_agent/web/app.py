@@ -1,0 +1,426 @@
+"""FastAPI backend for the live trading dashboard.
+
+Thin HTTP layer over the existing portfolio engine. Quotes are cached briefly
+so the UI can poll without hammering the market-data provider. When
+STOCK_AGENT_AI_INTERVAL is set (and an API key is present), a background loop
+runs an AI trading round on a randomized cadence while the server is up.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Lock
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from ..config import load_config
+from ..data.market import MarketDataError, Quote, get_quote
+from ..db.models import TradeSide
+from ..db.session import get_session, init_engine
+from ..portfolio import service
+
+log = logging.getLogger("stock_agent.autotrade")
+
+app = FastAPI(title="stock-agent dashboard")
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+# --------------------------------------------------------------------------- #
+# Short-lived quote cache (UI polls every few seconds)
+# --------------------------------------------------------------------------- #
+_QUOTE_TTL = 5.0
+_quote_cache: dict[str, tuple[float, Quote]] = {}
+_cache_lock = Lock()
+
+
+def cached_quote(ticker: str) -> Quote:
+    ticker = ticker.strip().upper()
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _quote_cache.get(ticker)
+        if hit and now - hit[0] < _QUOTE_TTL:
+            return hit[1]
+    quote = get_quote(ticker)
+    with _cache_lock:
+        _quote_cache[ticker] = (now, quote)
+    return quote
+
+
+# --------------------------------------------------------------------------- #
+# Auto-trading scheduler
+# --------------------------------------------------------------------------- #
+_ai_status: dict = {
+    "auto": False,
+    "reason": None,          # why auto-trading is off / what it's waiting for
+    "interval_min": None,    # [lo, hi]
+    "market_hours_only": True,
+    "next_run_at": None,
+    "last_run_at": None,
+    "last_summary": None,
+    "last_error": None,
+}
+
+
+def _run_ai_round() -> dict:
+    from ..ai.trader import run_ai_trader
+
+    with get_session() as s:
+        return run_ai_trader(s, _ai_portfolio(s))
+
+
+async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
+    from ..ai.trader import is_us_market_open
+
+    while True:
+        delay_min = random.uniform(lo, hi)
+        _ai_status["next_run_at"] = (
+            datetime.now(timezone.utc) + timedelta(minutes=delay_min)
+        ).isoformat()
+        await asyncio.sleep(delay_min * 60)
+
+        if market_hours_only and not is_us_market_open():
+            _ai_status["last_summary"] = "Skipped: US market closed."
+            log.info("auto-trade skipped: market closed")
+            continue
+        try:
+            result = await asyncio.to_thread(_run_ai_round)
+            executed = sum(1 for d in result["decisions"] if d["executed"])
+            _ai_status["last_run_at"] = datetime.now(timezone.utc).isoformat()
+            _ai_status["last_summary"] = (
+                f"{executed} trade(s) executed. {result.get('summary', '')}".strip()
+            )
+            _ai_status["last_error"] = None
+            log.info("auto-trade round: %s", _ai_status["last_summary"])
+        except Exception as exc:  # keep the loop alive on any failure
+            _ai_status["last_error"] = str(exc)
+            log.warning("auto-trade round failed: %s", exc)
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    init_engine()
+    # Default human account + the AI trader account (with its own fund).
+    with get_session() as s:
+        service.ensure_base_accounts(s)
+
+    cfg = load_config()
+    _ai_status["market_hours_only"] = cfg.ai_market_hours_only
+    if cfg.ai_interval_min is None:
+        _ai_status["reason"] = "STOCK_AGENT_AI_INTERVAL not set"
+    elif not cfg.ai_enabled:
+        _ai_status["reason"] = "ANTHROPIC_API_KEY not set"
+    else:
+        lo, hi = cfg.ai_interval_min
+        _ai_status.update(auto=True, reason=None, interval_min=[lo, hi])
+        asyncio.create_task(_autotrade_loop(lo, hi, cfg.ai_market_hours_only))
+        log.info("auto-trading enabled: every %s-%s min", lo, hi)
+
+
+# --------------------------------------------------------------------------- #
+# Schemas
+# --------------------------------------------------------------------------- #
+class CreateAccount(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class CreatePortfolio(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    cash: float = Field(default=100_000.0, ge=0)
+    account: str = Field(default=service.DEFAULT_ACCOUNT)
+
+
+class AIRunRequest(BaseModel):
+    watchlist: list[str] | None = None
+
+
+class CreateJournalNote(BaseModel):
+    account: str
+    body: str = Field(min_length=1, max_length=5000)
+    title: str | None = Field(default=None, max_length=200)
+
+
+class TradeRequest(BaseModel):
+    portfolio: str
+    ticker: str
+    side: str  # "BUY" | "SELL"
+    quantity: float = Field(gt=0)
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/accounts")
+def list_accounts() -> list[dict]:
+    with get_session() as s:
+        return [
+            {
+                "name": a.name,
+                "kind": a.kind.value,
+                "portfolios": [p.name for p in service.list_portfolios(s, account=a)],
+            }
+            for a in service.list_accounts(s)
+        ]
+
+
+@app.post("/api/accounts")
+def create_account(body: CreateAccount) -> dict:
+    with get_session() as s:
+        try:
+            a = service.create_account(s, body.name)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        return {"name": a.name, "kind": a.kind.value}
+
+
+@app.get("/api/portfolios")
+def list_portfolios(account: str | None = None) -> list[dict]:
+    with get_session() as s:
+        acct = None
+        if account:
+            try:
+                acct = service.get_account(s, account)
+            except service.PortfolioError as exc:
+                raise HTTPException(404, str(exc))
+        return [
+            {"name": p.name, "initial_cash": p.initial_cash}
+            for p in service.list_portfolios(s, account=acct)
+        ]
+
+
+@app.post("/api/portfolios")
+def create_portfolio(body: CreatePortfolio) -> dict:
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, body.account)
+            p = service.create_portfolio(s, body.name, body.cash, account=acct)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        return {"name": p.name, "cash": body.cash, "account": body.account}
+
+
+@app.get("/api/portfolios/{name}")
+def portfolio_detail(name: str) -> dict:
+    """Cash, live-valued positions, and totals for one portfolio."""
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, name)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+
+        cash = service.cash_balance(p)
+        rows = []
+        holdings = 0.0
+        for pos in service.positions(p):
+            try:
+                price = cached_quote(pos.ticker).price
+            except MarketDataError:
+                price = None
+            mkt = pos.quantity * price if price is not None else None
+            if mkt is not None:
+                holdings += mkt
+            rows.append(
+                {
+                    "ticker": pos.ticker,
+                    "quantity": pos.quantity,
+                    "avg_cost": pos.avg_cost,
+                    "price": price,
+                    "market_value": mkt,
+                    "unrealized_pl": (mkt - pos.cost_basis) if mkt is not None else None,
+                    "unrealized_pl_pct": (
+                        (mkt - pos.cost_basis) / pos.cost_basis * 100
+                        if mkt is not None and pos.cost_basis
+                        else None
+                    ),
+                }
+            )
+        total = cash + holdings
+        return {
+            "name": p.name,
+            "cash": cash,
+            "holdings_value": holdings,
+            "total_value": total,
+            "initial_cash": p.initial_cash,
+            "total_pl": total - p.initial_cash,
+            "total_pl_pct": (
+                (total - p.initial_cash) / p.initial_cash * 100 if p.initial_cash else None
+            ),
+            "positions": rows,
+        }
+
+
+@app.post("/api/trade")
+def trade(body: TradeRequest) -> dict:
+    try:
+        side = TradeSide(body.side.upper())
+    except ValueError:
+        raise HTTPException(400, "side must be BUY or SELL")
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, body.portfolio)
+            t = service.execute_trade(s, p, body.ticker, side, body.quantity)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        except MarketDataError as exc:
+            raise HTTPException(502, str(exc))
+        return {
+            "ticker": t.ticker,
+            "side": t.side.value,
+            "quantity": t.quantity,
+            "price": t.price,
+            "cash": service.cash_balance(p),
+        }
+
+
+@app.get("/api/quote/{ticker}")
+def quote(ticker: str) -> dict:
+    try:
+        q = cached_quote(ticker)
+    except MarketDataError as exc:
+        raise HTTPException(404, str(exc))
+    return {
+        "ticker": q.ticker,
+        "name": q.name,
+        "price": q.price,
+        "currency": q.currency,
+        "previous_close": q.previous_close,
+        "change": q.change,
+        "change_pct": q.change_pct,
+    }
+
+
+# range → (yfinance period, interval)
+_RANGES = {
+    "1D": ("1d", "5m"),
+    "5D": ("5d", "30m"),
+    "1M": ("1mo", "1d"),
+    "6M": ("6mo", "1d"),
+    "1Y": ("1y", "1d"),
+}
+
+
+@app.get("/api/history/{ticker}")
+def history(ticker: str, range: str = "1D") -> dict:
+    """Closes for the chart. Intraday granularity for short ranges."""
+    if range not in _RANGES:
+        raise HTTPException(400, f"range must be one of {sorted(_RANGES)}")
+    period, interval = _RANGES[range]
+    import yfinance as yf
+
+    df = yf.Ticker(ticker.strip().upper()).history(period=period, interval=interval)
+    if df.empty:
+        raise HTTPException(404, f"No history for '{ticker.upper()}'.")
+    closes = df["Close"].dropna()
+    return {
+        "ticker": ticker.strip().upper(),
+        "range": range,
+        "points": [
+            {"t": int(ts.timestamp() * 1000), "close": float(v)}
+            for ts, v in closes.items()
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Journal & activity timeline
+# --------------------------------------------------------------------------- #
+@app.get("/api/journal")
+def journal_timeline(account: str, limit: int = 50) -> list[dict]:
+    """Unified feed: journal entries + activity + trades, newest first."""
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, account)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+        return service.timeline(s, acct, limit=min(limit, 200))
+
+
+@app.post("/api/journal")
+def journal_add(body: CreateJournalNote) -> dict:
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, body.account)
+            e = service.add_journal_entry(s, acct, body.body, title=body.title)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        return {"id": e.id, "at": e.created_at.isoformat()}
+
+
+# --------------------------------------------------------------------------- #
+# AI trader
+# --------------------------------------------------------------------------- #
+def _ai_portfolio(s):
+    acct = service.get_ai_account(s)
+    folios = service.list_portfolios(s, account=acct)
+    if not folios:
+        raise HTTPException(500, "AI account has no portfolio.")
+    return folios[0]
+
+
+def _require_ai_auth(s, authorization: str | None) -> None:
+    """If the AI account has a token issued, require it (Bearer). If no token
+    was ever issued, the endpoint stays open for local use."""
+    acct = service.get_ai_account(s)
+    if not acct.api_token_hash:
+        return
+    token = (authorization or "").removeprefix("Bearer").strip()
+    authed = service.authenticate_token(s, token)
+    if not authed or authed.id != acct.id:
+        raise HTTPException(
+            401,
+            "This endpoint requires the AI agent's token: "
+            "Authorization: Bearer <token>  (issue one with `stock-agent token issue`).",
+        )
+
+
+@app.post("/api/ai/run")
+def ai_run(body: AIRunRequest, authorization: str | None = Header(None)) -> dict:
+    """One AI trading round on the AI Trader's own fund."""
+    from ..ai.analyst import AIUnavailableError
+    from ..ai.trader import run_ai_trader
+
+    with get_session() as s:
+        _require_ai_auth(s, authorization)
+        p = _ai_portfolio(s)
+        try:
+            return run_ai_trader(s, p, watchlist=body.watchlist)
+        except AIUnavailableError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:  # surface model/data errors readably
+            raise HTTPException(502, f"AI trading round failed: {exc}")
+
+
+@app.get("/api/ai/status")
+def ai_status() -> dict:
+    """Auto-trading scheduler state."""
+    return _ai_status
+
+
+@app.get("/api/ai/trades")
+def ai_trades(limit: int = 20) -> list[dict]:
+    """The AI fund's recent trades, with rationale."""
+    with get_session() as s:
+        p = _ai_portfolio(s)
+        trades = sorted(p.trades, key=lambda t: t.executed_at, reverse=True)[:limit]
+        return [
+            {
+                "ticker": t.ticker,
+                "side": t.side.value,
+                "quantity": t.quantity,
+                "price": t.price,
+                "note": t.note,
+                "executed_at": t.executed_at.isoformat(),
+            }
+            for t in trades
+        ]

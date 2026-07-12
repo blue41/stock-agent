@@ -1,0 +1,223 @@
+"""Tests for portfolio simulation logic (no network / market data needed)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from stock_agent.db.models import Base, TradeSide
+from stock_agent.portfolio import service
+
+
+@pytest.fixture()
+def session():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False, future=True)
+    s = Session()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_create_and_cash(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    assert service.cash_balance(p) == 100_000
+
+
+def test_buy_reduces_cash_and_creates_position(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=200.0)
+
+    assert service.cash_balance(p) == pytest.approx(98_000)
+    pos = service.positions(p)
+    assert len(pos) == 1
+    assert pos[0].ticker == "AAPL"
+    assert pos[0].quantity == 10
+    assert pos[0].avg_cost == pytest.approx(200.0)
+
+
+def test_average_cost_basis(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=100.0)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=200.0)
+    pos = service.positions(p)[0]
+    assert pos.quantity == 20
+    assert pos.avg_cost == pytest.approx(150.0)
+
+
+def test_sell_reduces_position(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=100.0)
+    service.execute_trade(session, p, "AAPL", TradeSide.SELL, 4, price=150.0)
+    pos = service.positions(p)[0]
+    assert pos.quantity == 6
+    assert pos.avg_cost == pytest.approx(100.0)  # avg cost unchanged by a sale
+    # cash: 100000 - 1000 (buy) + 600 (sell) = 99600
+    assert service.cash_balance(p) == pytest.approx(99_600)
+
+
+def test_cannot_overspend(session):
+    p = service.create_portfolio(session, "test", 1_000)
+    with pytest.raises(service.PortfolioError):
+        service.execute_trade(session, p, "AAPL", TradeSide.BUY, 100, price=200.0)
+
+
+def test_cannot_oversell(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 5, price=100.0)
+    with pytest.raises(service.PortfolioError):
+        service.execute_trade(session, p, "AAPL", TradeSide.SELL, 10, price=100.0)
+
+
+def test_accounts_scope_portfolios(session):
+    a1 = service.create_account(session, "alice")
+    a2 = service.create_account(session, "bob")
+    service.create_portfolio(session, "alice-growth", 50_000, account=a1)
+    service.create_portfolio(session, "bob-value", 25_000, account=a2)
+
+    assert [p.name for p in service.list_portfolios(session, account=a1)] == ["alice-growth"]
+    assert [p.name for p in service.list_portfolios(session, account=a2)] == ["bob-value"]
+    assert len(service.list_portfolios(session)) == 2  # unscoped → all
+
+
+def test_ensure_base_accounts_creates_ai_fund_and_adopts_orphans(session):
+    orphan = service.create_portfolio(session, "legacy", 10_000)  # no account
+    service.ensure_base_accounts(session)
+
+    names = {a.name for a in service.list_accounts(session)}
+    assert service.DEFAULT_ACCOUNT in names and service.AI_ACCOUNT in names
+
+    ai = service.get_account(session, service.AI_ACCOUNT)
+    assert ai.kind.value == "AI"
+    assert service.get_ai_account(session).id == ai.id  # resolved by kind, not name
+    assert [p.name for p in service.list_portfolios(session, account=ai)] == ["AI Fund"]
+
+    default = service.get_account(session, service.DEFAULT_ACCOUNT)
+    assert orphan.account_id == default.id  # adopted
+
+
+def test_trade_note_persisted(session):
+    p = service.create_portfolio(session, "noted", 10_000)
+    t = service.execute_trade(
+        session, p, "AAPL", TradeSide.BUY, 5, price=100.0, note="momentum entry"
+    )
+    assert t.note == "momentum entry"
+
+
+def test_journal_and_activity_timeline(session):
+    acct = service.create_account(session, "journaler")          # logs "Account created"
+    p = service.create_portfolio(session, "jf", 10_000, account=acct)  # logs "Portfolio created"
+    service.add_journal_entry(session, acct, "Watching semis this week.", title="Plan")
+    service.execute_trade(session, p, "NVDA", TradeSide.BUY, 2, price=200.0, note="momentum")
+
+    entries = service.list_journal(session, acct)
+    kinds = [e.kind for e in entries]
+    assert "note" in kinds and "activity" in kinds
+    assert entries[0].body == "Watching semis this week."      # newest journal entry first
+
+    tl = service.timeline(session, acct)
+    types = {i["type"] for i in tl}
+    assert types == {"journal", "trade"}                        # trades merged, not duplicated
+    trade_items = [i for i in tl if i["type"] == "trade"]
+    assert trade_items[0]["title"] == "BUY 2 NVDA @ 200.00"
+    assert trade_items[0]["body"] == "momentum"
+
+    # scoping: another account sees none of it
+    other = service.create_account(session, "other")
+    assert all("journaler" not in (i["title"] or "") for i in service.timeline(session, other))
+    assert len(service.timeline(session, other)) == 1           # just its own "Account created"
+
+
+def test_journal_rejects_empty(session):
+    acct = service.create_account(session, "quiet")
+    with pytest.raises(service.PortfolioError):
+        service.add_journal_entry(session, acct, "   ")
+
+
+def test_token_issue_authenticate_revoke(session):
+    acct = service.create_account(session, "agent")
+    token = service.issue_token(session, acct)
+
+    assert token.startswith("sa_")
+    assert acct.api_token_hash != token  # only the hash is stored
+    assert service.authenticate_token(session, token).id == acct.id
+    assert service.authenticate_token(session, "sa_wrong") is None
+    assert service.authenticate_token(session, None) is None
+
+    # rotation invalidates the old token
+    token2 = service.issue_token(session, acct)
+    assert service.authenticate_token(session, token) is None
+    assert service.authenticate_token(session, token2).id == acct.id
+
+    service.revoke_token(session, acct)
+    assert acct.api_token_hash is None
+    assert service.authenticate_token(session, token2) is None
+
+
+def test_performance_window_uses_local_day(session, monkeypatch):
+    """An evening trade (past midnight UTC) still belongs to the local day."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from stock_agent.portfolio import performance as perf
+
+    # Pretend the machine is in US Pacific time.
+    pacific = ZoneInfo("America/Los_Angeles")
+
+    p = service.create_portfolio(session, "tz", 10_000)
+    # 5:14 PM PDT on Jul 11 == 00:14 UTC on Jul 12
+    service.execute_trade(
+        session, p, "MSFT", TradeSide.BUY, 2, price=385.0,
+        executed_at=datetime(2026, 7, 12, 0, 14, tzinfo=timezone.utc),
+    )
+
+    # No market lookups needed: value the window via the trade ledger only.
+    monkeypatch.setattr(perf, "close_price_on_or_before", lambda t, d: 385.0)
+
+    report = perf.performance(p, date(2026, 7, 1), date(2026, 7, 11), tz=pacific)
+    msft = [t for t in report.by_ticker if t.ticker == "MSFT"]
+    assert msft and msft[0].net_invested == pytest.approx(770.0)
+
+    # ...whereas a UTC window (old behavior) would have excluded it
+    report_utc = perf.performance(p, date(2026, 7, 1), date(2026, 7, 11), tz=timezone.utc)
+    assert not [t for t in report_utc.by_ticker if t.ticker == "MSFT"]
+
+
+def test_interval_parsing():
+    from stock_agent.config import _parse_interval
+
+    assert _parse_interval("30-60") == (30, 60)
+    assert _parse_interval("45") == (45, 45)
+    assert _parse_interval("") is None
+    assert _parse_interval("0") is None
+    assert _parse_interval("60-30") is None  # hi < lo
+    assert _parse_interval("abc") is None
+
+
+def test_us_market_hours():
+    from zoneinfo import ZoneInfo
+
+    from stock_agent.ai.trader import is_us_market_open
+
+    et = ZoneInfo("America/New_York")
+    assert is_us_market_open(datetime(2026, 7, 8, 10, 0, tzinfo=et))       # Wed 10:00
+    assert not is_us_market_open(datetime(2026, 7, 8, 9, 29, tzinfo=et))   # pre-open
+    assert not is_us_market_open(datetime(2026, 7, 8, 16, 0, tzinfo=et))   # at close
+    assert not is_us_market_open(datetime(2026, 7, 11, 12, 0, tzinfo=et))  # Saturday
+
+
+def test_positions_as_of_time(session):
+    p = service.create_portfolio(session, "test", 100_000)
+    early = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    late = datetime(2024, 6, 1, tzinfo=timezone.utc)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=100.0, executed_at=early)
+    service.execute_trade(session, p, "AAPL", TradeSide.BUY, 10, price=100.0, executed_at=late)
+
+    as_of_march = datetime(2024, 3, 1, tzinfo=timezone.utc)
+    pos = service.positions(p, until=as_of_march)
+    assert pos[0].quantity == 10  # only the January buy counts

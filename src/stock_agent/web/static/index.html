@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stock-agent — live simulator</title>
+<style>
+  :root {
+    --page:        #f9f9f7;
+    --surface-1:   #fcfcfb;
+    --text-primary:#0b0b0b;
+    --text-secondary:#52514e;
+    --muted:       #898781;
+    --grid:        #e1e0d9;
+    --baseline:    #c3c2b7;
+    --border:      rgba(11,11,11,0.10);
+    --series-1:    #2a78d6;
+    --delta-good:  #006300;
+    --delta-bad:   #d03b3b;
+    --btn-buy:     #0ca30c;
+    --btn-sell:    #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page:        #0d0d0d;
+      --surface-1:   #1a1a19;
+      --text-primary:#ffffff;
+      --text-secondary:#c3c2b7;
+      --muted:       #898781;
+      --grid:        #2c2c2a;
+      --baseline:    #383835;
+      --border:      rgba(255,255,255,0.10);
+      --series-1:    #3987e5;
+      --delta-good:  #0ca30c;
+      --delta-bad:   #d03b3b;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--page); color: var(--text-primary);
+    padding: 20px; max-width: 1100px; margin: 0 auto;
+  }
+  h1 { font-size: 17px; font-weight: 650; margin-bottom: 14px; }
+  h1 .live { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 8px; }
+
+  /* filter row */
+  .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  .filters select, .filters input, .filters button, .trade input, .trade button {
+    font: inherit; color: var(--text-primary);
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px;
+  }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; padding: 6px 11px; cursor: pointer; color: var(--text-secondary); }
+  .seg button.on { background: var(--surface-1); color: var(--text-primary); font-weight: 600; }
+
+  /* stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .tile .label { color: var(--text-secondary); font-size: 12px; }
+  .tile .value { font-size: 24px; font-weight: 600; margin-top: 2px; }
+  .tile .delta { font-size: 12px; margin-top: 2px; }
+  .up   { color: var(--delta-good); }
+  .down { color: var(--delta-bad); }
+
+  .grid2 { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; align-items: start; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; }
+  .card.loading .chartwrap { opacity: .45; }
+  .chartwrap { position: relative; }
+  #chart { width: 100%; height: 300px; display: block; }
+  #tooltip {
+    position: absolute; pointer-events: none; display: none;
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.12);
+    white-space: nowrap; z-index: 5;
+  }
+  #tooltip .v { font-weight: 650; font-size: 13px; }
+  #tooltip .k { color: var(--text-secondary); }
+  #tooltip .key { display:inline-block; width: 12px; height: 2px; background: var(--series-1); vertical-align: middle; margin-right: 5px; }
+
+  /* trade panel */
+  .trade { display: flex; flex-direction: column; gap: 8px; }
+  .trade .row { display: flex; gap: 8px; }
+  .trade input { flex: 1; min-width: 0; }
+  .trade button { cursor: pointer; font-weight: 600; color: #fff; border: 0; flex: 1; padding: 8px; }
+  .trade .buy  { background: var(--btn-buy); }
+  .trade .sell { background: var(--btn-sell); }
+  #tradeMsg { font-size: 12px; color: var(--text-secondary); min-height: 16px; }
+  #tradeMsg.err { color: var(--delta-bad); }
+
+  /* positions table */
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: right; color: var(--muted); font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; padding: 6px 8px; border-bottom: 1px solid var(--grid); }
+  th:first-child, td:first-child { text-align: left; }
+  td { text-align: right; padding: 7px 8px; border-bottom: 1px solid var(--grid); }
+  tr.pos { cursor: pointer; }
+  tr.pos:hover td { background: color-mix(in srgb, var(--series-1) 7%, transparent); }
+  tr.sel td:first-child { font-weight: 650; }
+  .empty { color: var(--muted); padding: 12px 8px; }
+</style>
+</head>
+<body>
+  <h1>stock-agent <span class="live">live paper trading · real market data</span></h1>
+
+  <!-- filter row: account + portfolio + ticker + range -->
+  <div class="filters">
+    <select id="accountSel" aria-label="Account"></select>
+    <button id="newAccount" title="Create an account">+ Account</button>
+    <select id="portfolioSel" aria-label="Portfolio"></select>
+    <button id="newPortfolio" title="Create a portfolio">+ New</button>
+    <input id="tickerInput" placeholder="Ticker (e.g. AAPL)" size="12" aria-label="Ticker">
+    <button id="watchBtn">Chart</button>
+    <span class="seg" id="rangeSeg" role="tablist" aria-label="Date range">
+      <button data-r="1D" class="on">1D</button><button data-r="5D">5D</button><button data-r="1M">1M</button><button data-r="6M">6M</button><button data-r="1Y">1Y</button>
+    </span>
+  </div>
+
+  <!-- stat tiles -->
+  <div class="tiles">
+    <div class="tile"><div class="label">Cash</div><div class="value" id="tCash">—</div></div>
+    <div class="tile"><div class="label">Holdings</div><div class="value" id="tHold">—</div></div>
+    <div class="tile"><div class="label">Total value</div><div class="value" id="tTotal">—</div></div>
+    <div class="tile"><div class="label">Total P/L</div><div class="value" id="tPL">—</div><div class="delta" id="tPLd"></div></div>
+  </div>
+
+  <div class="grid2">
+    <!-- price chart -->
+    <div class="card" id="chartCard">
+      <h2 id="chartTitle">—</h2>
+      <div class="chartwrap">
+        <svg id="chart" role="img" aria-label="Price chart"></svg>
+        <div id="tooltip"></div>
+      </div>
+    </div>
+
+    <!-- trade panel -->
+    <div class="card">
+      <h2>Trade</h2>
+      <div class="trade">
+        <div class="row"><input id="qtyInput" type="number" min="0" step="any" placeholder="Quantity"></div>
+        <div class="row">
+          <button class="buy" id="buyBtn">Buy</button>
+          <button class="sell" id="sellBtn">Sell</button>
+        </div>
+        <div id="tradeMsg"></div>
+        <div style="font-size:11px;color:var(--muted)" id="tradeHint">Executes at the live market price of the charted ticker. Virtual money only.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI trader -->
+  <div class="card" style="margin-top:10px">
+    <h2>AI Trader <span style="font-weight:400">· its own account, managed by Claude · virtual money</span></h2>
+    <div class="trade">
+      <div class="row">
+        <button id="aiRunBtn" style="background:var(--series-1);color:#fff;border:0;font-weight:600;cursor:pointer;flex:0 0 auto;padding:8px 16px">Run AI trading round</button>
+        <div id="aiMsg" style="align-self:center;font-size:12px;color:var(--text-secondary)"></div>
+      </div>
+      <div id="aiSummary" style="font-size:13px;color:var(--text-secondary)"></div>
+      <details id="aiResearchWrap" hidden style="font-size:12px;color:var(--muted)">
+        <summary style="cursor:pointer">📰 Market research used for this round</summary>
+        <div id="aiResearch" style="margin-top:4px;white-space:pre-wrap"></div>
+      </details>
+      <div id="aiAuto" style="font-size:12px;color:var(--muted)"></div>
+    </div>
+    <table style="margin-top:8px">
+      <thead><tr><th>When</th><th>Side</th><th>Ticker</th><th>Qty</th><th>Price</th><th style="text-align:left">Rationale</th></tr></thead>
+      <tbody id="aiBody"></tbody>
+    </table>
+    <div class="empty" id="aiEmpty" hidden>No AI trades yet — run a round above (needs ANTHROPIC_API_KEY on the server).</div>
+  </div>
+
+  <!-- journal / activity timeline -->
+  <div class="card" style="margin-top:10px">
+    <h2>Journal <span style="font-weight:400">· reasoning &amp; activity for this account</span></h2>
+    <div class="trade" style="margin-bottom:8px">
+      <div class="row">
+        <input id="jBody" placeholder="Add a note (why you made a move, what you're watching…)" maxlength="5000">
+        <button id="jAdd" style="flex:0 0 auto;background:var(--series-1)">Add note</button>
+      </div>
+      <div id="jMsg" style="font-size:12px;color:var(--text-secondary);min-height:14px"></div>
+    </div>
+    <div id="jList" style="display:flex;flex-direction:column;gap:10px"></div>
+    <div class="empty" id="jEmpty" hidden>Nothing here yet.</div>
+  </div>
+
+  <!-- positions -->
+  <div class="card" style="margin-top:10px">
+    <h2>Positions <span style="font-weight:400">· click a row to chart it</span></h2>
+    <table>
+      <thead><tr><th>Ticker</th><th>Qty</th><th>Avg cost</th><th>Price</th><th>Value</th><th>Unrealized P/L</th></tr></thead>
+      <tbody id="posBody"></tbody>
+    </table>
+    <div class="empty" id="posEmpty" hidden>No open positions — buy something above.</div>
+  </div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmtMoney = x => x == null ? "—" : x.toLocaleString(undefined, {style:"currency", currency:"USD"});
+const fmtPct = x => x == null ? "" : (x >= 0 ? "+" : "") + x.toFixed(2) + "%";
+const fmtSigned = x => x == null ? "—" : (x >= 0 ? "+" : "−") + fmtMoney(Math.abs(x)).replace(/^/, "");
+
+const state = { accounts: [], account: null, portfolio: null, ticker: "AAPL", range: "1D", points: [], detail: null };
+const isAIAccount = () => { const a = state.accounts.find(a => a.name === state.account); return a && a.kind === "AI"; };
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || r.statusText); }
+  return r.json();
+}
+
+/* ---------------- accounts & portfolios ---------------- */
+async function loadAccounts(selectName) {
+  state.accounts = await api("/api/accounts");
+  const sel = $("accountSel");
+  sel.replaceChildren();
+  for (const a of state.accounts) {
+    const o = document.createElement("option");
+    o.value = a.name;                            // textContent: names are untrusted
+    o.textContent = a.kind === "AI" ? `🤖 ${a.name}` : a.name;
+    sel.appendChild(o);
+  }
+  if (!state.accounts.length) { state.account = null; return; }
+  state.account = selectName && state.accounts.some(a => a.name === selectName)
+    ? selectName : state.accounts[0].name;
+  sel.value = state.account;
+}
+
+async function loadPortfolios(selectName) {
+  const list = state.account
+    ? await api("/api/portfolios?account=" + encodeURIComponent(state.account))
+    : [];
+  const sel = $("portfolioSel");
+  sel.replaceChildren();
+  for (const p of list) {
+    const o = document.createElement("option");
+    o.value = o.textContent = p.name;           // textContent: names are untrusted
+    sel.appendChild(o);
+  }
+  if (!list.length) { state.portfolio = null; renderDetail(null); return; }
+  state.portfolio = selectName && list.some(p => p.name === selectName) ? selectName : list[0].name;
+  sel.value = state.portfolio;
+  updateTradeLock();
+}
+
+function updateTradeLock() {
+  const locked = isAIAccount();
+  $("buyBtn").disabled = $("sellBtn").disabled = $("qtyInput").disabled = locked;
+  $("buyBtn").style.opacity = $("sellBtn").style.opacity = locked ? .45 : 1;
+  $("tradeHint").textContent = locked
+    ? "This account is AI-managed — use the AI Trader panel below."
+    : "Executes at the live market price of the charted ticker. Virtual money only.";
+}
+
+async function refreshDetail() {
+  if (!state.portfolio) { renderDetail(null); return; }
+  try { renderDetail(state.detail = await api("/api/portfolios/" + encodeURIComponent(state.portfolio))); }
+  catch { /* keep last frame */ }
+}
+
+function renderDetail(d) {
+  $("tCash").textContent = d ? fmtMoney(d.cash) : "—";
+  $("tHold").textContent = d ? fmtMoney(d.holdings_value) : "—";
+  $("tTotal").textContent = d ? fmtMoney(d.total_value) : "—";
+  const pl = d ? d.total_pl : null;
+  const plEl = $("tPL"), plD = $("tPLd");
+  plEl.textContent = d ? fmtSigned(pl) : "—";
+  plEl.className = "value " + (pl > 0 ? "up" : pl < 0 ? "down" : "");
+  plD.textContent = d && d.total_pl_pct != null ? fmtPct(d.total_pl_pct) + " vs deposits" : "";
+  plD.className = "delta " + (pl > 0 ? "up" : pl < 0 ? "down" : "");
+
+  const body = $("posBody");
+  body.replaceChildren();
+  const rows = d ? d.positions : [];
+  $("posEmpty").hidden = rows.length > 0;
+  for (const p of rows) {
+    const tr = document.createElement("tr");
+    tr.className = "pos" + (p.ticker === state.ticker ? " sel" : "");
+    tr.tabIndex = 0;
+    const cells = [
+      p.ticker, p.quantity.toLocaleString(), fmtMoney(p.avg_cost), fmtMoney(p.price),
+      fmtMoney(p.market_value),
+      p.unrealized_pl == null ? "—" : fmtSigned(p.unrealized_pl) + " (" + fmtPct(p.unrealized_pl_pct) + ")",
+    ];
+    cells.forEach((c, i) => {
+      const td = document.createElement("td");
+      td.textContent = c;                       // untrusted → textContent
+      if (i === 5 && p.unrealized_pl != null) td.className = p.unrealized_pl >= 0 ? "up" : "down";
+      tr.appendChild(td);
+    });
+    const pick = () => { state.ticker = p.ticker; $("tickerInput").value = p.ticker; loadChart(); refreshDetail(); };
+    tr.addEventListener("click", pick);
+    tr.addEventListener("keydown", e => { if (e.key === "Enter") pick(); });
+    body.appendChild(tr);
+  }
+}
+
+/* ---------------- chart ---------------- */
+const SVGNS = "http://www.w3.org/2000/svg";
+const PAD = { l: 54, r: 14, t: 10, b: 24 };
+
+async function loadChart() {
+  const card = $("chartCard");
+  card.classList.add("loading");                 // hold previous frame, dimmed
+  try {
+    const [h, q] = await Promise.all([
+      api(`/api/history/${encodeURIComponent(state.ticker)}?range=${state.range}`),
+      api(`/api/quote/${encodeURIComponent(state.ticker)}`).catch(() => null),
+    ]);
+    state.points = h.points;
+    const title = q && q.name ? `${h.ticker} · ${q.name}` : h.ticker;
+    const chg = q && q.change_pct != null ? `  ${fmtMoney(q.price)}  ${fmtPct(q.change_pct)}` : "";
+    $("chartTitle").textContent = title + chg;
+    drawChart();
+  } catch (e) {
+    $("chartTitle").textContent = `${state.ticker} — ${e.message}`;
+  } finally {
+    card.classList.remove("loading");
+  }
+}
+
+function niceTicks(min, max, n = 4) {
+  const span = max - min || 1;
+  const step = Math.pow(10, Math.floor(Math.log10(span / n)));
+  const err = span / n / step;
+  const mult = err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
+  const s = mult * step, ticks = [];
+  for (let v = Math.ceil(min / s) * s; v <= max + 1e-9; v += s) ticks.push(v);
+  return ticks;
+}
+
+function drawChart() {
+  const svg = $("chart");
+  svg.replaceChildren();
+  $("tooltip").style.display = "none";   // stale tooltip from the previous render
+  const pts = state.points;
+  if (!pts || pts.length < 2) return;
+
+  const W = svg.clientWidth || 640, H = svg.clientHeight || 300;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const xs = pts.map(p => p.t), ys = pts.map(p => p.close);
+  const xmin = xs[0], xmax = xs[xs.length - 1];
+  let ymin = Math.min(...ys), ymax = Math.max(...ys);
+  const padY = (ymax - ymin) * 0.08 || ymax * 0.01 || 1;
+  ymin -= padY; ymax += padY;
+  const X = t => PAD.l + (t - xmin) / (xmax - xmin) * (W - PAD.l - PAD.r);
+  const Y = v => H - PAD.b - (v - ymin) / (ymax - ymin) * (H - PAD.t - PAD.b);
+
+  const css = getComputedStyle(document.documentElement);
+  const C = name => css.getPropertyValue(name).trim();
+  const el = (tag, attrs) => {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    return e;
+  };
+
+  // hairline gridlines + y ticks (recessive)
+  for (const v of niceTicks(ymin, ymax)) {
+    const y = Y(v);
+    svg.appendChild(el("line", { x1: PAD.l, x2: W - PAD.r, y1: y, y2: y, stroke: C("--grid"), "stroke-width": 1 }));
+    const t = el("text", { x: PAD.l - 8, y: y + 4, "text-anchor": "end", fill: C("--muted"), "font-size": 11 });
+    t.textContent = v >= 1000 ? v.toLocaleString() : v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0);
+    svg.appendChild(t);
+  }
+  // baseline
+  svg.appendChild(el("line", { x1: PAD.l, x2: W - PAD.r, y1: H - PAD.b, y2: H - PAD.b, stroke: C("--baseline"), "stroke-width": 1 }));
+  // x labels: first / last
+  const fmtT = t => {
+    const d = new Date(t);
+    return state.range === "1D" || state.range === "5D"
+      ? d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+      : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: state.range === "1Y" ? "2-digit" : undefined });
+  };
+  for (const [t, anchor] of [[xmin, "start"], [xmax, "end"]]) {
+    const tx = el("text", { x: X(t), y: H - 7, "text-anchor": anchor, fill: C("--muted"), "font-size": 11 });
+    tx.textContent = fmtT(t);
+    svg.appendChild(tx);
+  }
+
+  // area wash (~10% opacity) + 2px line
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.close).toFixed(1)}`).join("");
+  svg.appendChild(el("path", {
+    d: `${path}L${X(xmax).toFixed(1)},${H - PAD.b}L${X(xmin).toFixed(1)},${H - PAD.b}Z`,
+    fill: C("--series-1"), opacity: 0.1,
+  }));
+  svg.appendChild(el("path", { d: path, fill: "none", stroke: C("--series-1"), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+
+  // end marker (≥8px, 2px surface ring) + end label in text ink
+  const last = pts[pts.length - 1];
+  svg.appendChild(el("circle", { cx: X(last.t), cy: Y(last.close), r: 4.5, fill: C("--series-1"), stroke: C("--surface-1"), "stroke-width": 2 }));
+  const endLbl = el("text", {
+    x: Math.min(X(last.t) + 8, W - PAD.r - 2), y: Y(last.close) - 8,
+    "text-anchor": "end", fill: C("--text-primary"), "font-size": 12, "font-weight": 600,
+  });
+  endLbl.textContent = last.close.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  svg.appendChild(endLbl);
+
+  // crosshair + tooltip layer
+  const cross = el("line", { y1: PAD.t, y2: H - PAD.b, stroke: C("--baseline"), "stroke-width": 1, visibility: "hidden" });
+  const dot = el("circle", { r: 4.5, fill: C("--series-1"), stroke: C("--surface-1"), "stroke-width": 2, visibility: "hidden" });
+  svg.appendChild(cross); svg.appendChild(dot);
+  const tip = $("tooltip");
+  const hover = el("rect", { x: PAD.l, y: PAD.t, width: W - PAD.l - PAD.r, height: H - PAD.t - PAD.b, fill: "transparent" });
+  svg.appendChild(hover);
+
+  const move = ev => {
+    const box = svg.getBoundingClientRect();
+    const px = (ev.clientX - box.left) * (W / box.width);
+    const t = xmin + (px - PAD.l) / (W - PAD.l - PAD.r) * (xmax - xmin);
+    let lo = 0, hi = pts.length - 1;                       // nearest point
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; (pts[m].t < t) ? lo = m : hi = m; }
+    const p = (t - pts[lo].t) < (pts[hi].t - t) ? pts[lo] : pts[hi];
+    const x = X(p.t), y = Y(p.close);
+    cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", x); dot.setAttribute("cy", y); dot.setAttribute("visibility", "visible");
+    tip.replaceChildren();
+    const v = document.createElement("div"); v.className = "v";
+    const key = document.createElement("span"); key.className = "key";
+    v.appendChild(key); v.appendChild(document.createTextNode(fmtMoney(p.close)));
+    const k = document.createElement("div"); k.className = "k"; k.textContent = fmtT(p.t);
+    tip.appendChild(v); tip.appendChild(k);
+    tip.style.display = "block";
+    const wrap = svg.parentElement.getBoundingClientRect();
+    const tx = ev.clientX - wrap.left + 12, flip = tx + tip.offsetWidth + 8 > wrap.width;
+    tip.style.left = (flip ? tx - tip.offsetWidth - 24 : tx) + "px";
+    tip.style.top = Math.max(0, ev.clientY - wrap.top - tip.offsetHeight - 10) + "px";
+  };
+  hover.addEventListener("pointermove", move);
+  hover.addEventListener("pointerleave", () => {
+    cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden");
+    tip.style.display = "none";
+  });
+}
+
+/* ---------------- trading ---------------- */
+async function doTrade(side) {
+  const qty = parseFloat($("qtyInput").value);
+  const msg = $("tradeMsg");
+  msg.className = "";
+  if (!state.portfolio) { msg.className = "err"; msg.textContent = "Create a portfolio first."; return; }
+  if (!(qty > 0)) { msg.className = "err"; msg.textContent = "Enter a quantity."; return; }
+  msg.textContent = "Executing…";
+  try {
+    const r = await api("/api/trade", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ portfolio: state.portfolio, ticker: state.ticker, side, quantity: qty }),
+    });
+    msg.textContent = `${side === "BUY" ? "Bought" : "Sold"} ${r.quantity} ${r.ticker} @ ${fmtMoney(r.price)} · cash ${fmtMoney(r.cash)}`;
+    refreshDetail(); refreshJournal();
+  } catch (e) { msg.className = "err"; msg.textContent = e.message; }
+}
+
+/* ---------------- journal / timeline ---------------- */
+const KIND_BADGE = { ai_round: "🤖 AI round", trade: "↔ Trade", activity: "⚙ Activity", note: "✎ Note" };
+
+async function refreshJournal() {
+  if (!state.account) { $("jList").replaceChildren(); $("jEmpty").hidden = false; return; }
+  try {
+    const items = await api("/api/journal?account=" + encodeURIComponent(state.account));
+    const list = $("jList");
+    list.replaceChildren();
+    $("jEmpty").hidden = items.length > 0;
+    for (const it of items) {
+      const box = document.createElement("div");
+      box.style.cssText = "border-top:1px solid var(--grid);padding-top:8px";
+      const head = document.createElement("div");
+      head.style.cssText = "font-size:12px;color:var(--muted)";
+      const when = new Date(it.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      head.textContent = `${when} · ${KIND_BADGE[it.kind] || it.kind}`;
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;font-size:13px;margin:2px 0";
+      title.textContent = it.title || "";                     // untrusted → textContent
+      const body = document.createElement("div");
+      body.style.cssText = "font-size:12.5px;color:var(--text-secondary);white-space:pre-wrap";
+      const long = (it.body || "").length > 400;
+      body.textContent = long ? it.body.slice(0, 400) + "…" : (it.body || "");
+      box.append(head, title, body);
+      if (long) {
+        const more = document.createElement("button");
+        more.textContent = "Show full entry";
+        more.style.cssText = "margin-top:4px;font-size:11px;background:none;border:0;color:var(--series-1);cursor:pointer;padding:0";
+        more.addEventListener("click", () => { body.textContent = it.body; more.remove(); });
+        box.appendChild(more);
+      }
+      list.appendChild(box);
+    }
+  } catch { /* keep last frame */ }
+}
+
+$("jAdd").addEventListener("click", async () => {
+  const body = $("jBody").value.trim(), msg = $("jMsg");
+  msg.textContent = "";
+  if (!body) return;
+  if (!state.account) { msg.textContent = "Select an account first."; return; }
+  try {
+    await api("/api/journal", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account: state.account, body }) });
+    $("jBody").value = "";
+    refreshJournal();
+  } catch (e) { msg.textContent = e.message; }
+});
+$("jBody").addEventListener("keydown", e => { if (e.key === "Enter") $("jAdd").click(); });
+
+/* ---------------- AI trader ---------------- */
+async function refreshAIStatus() {
+  try {
+    const s = await api("/api/ai/status");
+    const el = $("aiAuto");
+    if (s.auto) {
+      const next = s.next_run_at ? new Date(s.next_run_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "…";
+      let line = `Auto-trading on — every ${s.interval_min[0]}–${s.interval_min[1]} min` +
+                 (s.market_hours_only ? " (market hours)" : "") + ` · next round ~${next}`;
+      if (s.last_run_at) line += ` · last: ${new Date(s.last_run_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+      el.textContent = line;
+      if (s.last_summary && !$("aiSummary").textContent) $("aiSummary").textContent = s.last_summary;
+    } else {
+      el.textContent = `Auto-trading off — ${s.reason || "not configured"}. Set STOCK_AGENT_AI_INTERVAL=30-60 in .env to enable.`;
+    }
+  } catch { /* keep last frame */ }
+}
+
+async function refreshAITrades() {
+  try {
+    const rows = await api("/api/ai/trades");
+    const body = $("aiBody");
+    body.replaceChildren();
+    $("aiEmpty").hidden = rows.length > 0;
+    for (const t of rows) {
+      const tr = document.createElement("tr");
+      const cells = [
+        new Date(t.executed_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+        t.side, t.ticker, t.quantity.toLocaleString(), fmtMoney(t.price), t.note || "—",
+      ];
+      cells.forEach((c, i) => {
+        const td = document.createElement("td");
+        td.textContent = c;                     // rationale is model output → textContent
+        if (i === 1) td.className = t.side === "BUY" ? "up" : "down";
+        if (i === 5) { td.style.textAlign = "left"; td.style.color = "var(--text-secondary)"; }
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    }
+  } catch { /* keep last frame */ }
+}
+
+async function aiRunRequest(retry = true) {
+  const headers = { "Content-Type": "application/json" };
+  const tok = localStorage.getItem("aiToken");
+  if (tok) headers["Authorization"] = "Bearer " + tok;
+  const r = await fetch("/api/ai/run", { method: "POST", headers, body: "{}" });
+  if (r.status === 401 && retry) {
+    const t = prompt("This AI account is token-protected. Paste the agent token (sa_…):");
+    if (!t) throw new Error("Token required.");
+    localStorage.setItem("aiToken", t.trim());
+    return aiRunRequest(false);
+  }
+  if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || r.statusText); }
+  return r.json();
+}
+
+$("aiRunBtn").addEventListener("click", async () => {
+  const msg = $("aiMsg"), btn = $("aiRunBtn");
+  btn.disabled = true; msg.textContent = "Claude is reviewing the market…";
+  $("aiSummary").textContent = "";
+  try {
+    const r = await aiRunRequest();
+    const done = r.decisions.filter(d => d.executed).length;
+    msg.textContent = `Round complete — ${done} trade${done === 1 ? "" : "s"} executed, ${r.decisions.length - done} held/skipped.`;
+    $("aiSummary").textContent = r.summary || "";
+    $("aiResearchWrap").hidden = !r.research;
+    $("aiResearch").textContent = r.research || "";   // model output → textContent
+    refreshAITrades();
+    if (isAIAccount()) { refreshDetail(); refreshJournal(); }
+  } catch (e) { msg.textContent = e.message; }
+  finally { btn.disabled = false; }
+});
+
+/* ---------------- wiring ---------------- */
+$("accountSel").addEventListener("change", async e => {
+  state.account = e.target.value;
+  await loadPortfolios(); refreshDetail(); refreshJournal();
+});
+$("newAccount").addEventListener("click", async () => {
+  const name = prompt("Account name:");
+  if (!name) return;
+  try { await api("/api/accounts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }); }
+  catch (e) { alert(e.message); return; }
+  await loadAccounts(name); await loadPortfolios(); refreshDetail();
+});
+$("portfolioSel").addEventListener("change", e => { state.portfolio = e.target.value; refreshDetail(); });
+$("newPortfolio").addEventListener("click", async () => {
+  const name = prompt("Portfolio name:");
+  if (!name) return;
+  const cash = parseFloat(prompt("Starting virtual cash:", "100000") || "100000");
+  try { await api("/api/portfolios", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, cash, account: state.account }) }); }
+  catch (e) { alert(e.message); return; }
+  await loadPortfolios(name); refreshDetail();
+});
+$("watchBtn").addEventListener("click", () => {
+  const t = $("tickerInput").value.trim().toUpperCase();
+  if (t) { state.ticker = t; loadChart(); }
+});
+$("tickerInput").addEventListener("keydown", e => { if (e.key === "Enter") $("watchBtn").click(); });
+$("rangeSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.range = b.dataset.r;
+  for (const x of $("rangeSeg").children) x.classList.toggle("on", x === b);
+  loadChart();
+});
+$("buyBtn").addEventListener("click", () => doTrade("BUY"));
+$("sellBtn").addEventListener("click", () => doTrade("SELL"));
+window.addEventListener("resize", drawChart);
+
+(async function init() {
+  $("tickerInput").value = state.ticker;
+  await loadAccounts();
+  await loadPortfolios();
+  await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshAIStatus(), refreshJournal()]);
+  setInterval(refreshDetail, 10_000);   // live position P/L
+  setInterval(loadChart, 60_000);       // live chart refresh
+  setInterval(refreshAITrades, 60_000); // scheduled AI trades appear without reload
+  setInterval(refreshAIStatus, 30_000); // auto-trade countdown/status
+  setInterval(refreshJournal, 60_000);  // journal/timeline stays fresh
+})();
+</script>
+</body>
+</html>
