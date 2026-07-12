@@ -211,6 +211,44 @@ def test_us_market_hours():
     assert not is_us_market_open(datetime(2026, 7, 11, 12, 0, tzinfo=et))  # Saturday
 
 
+def test_stream_normalizers():
+    from stock_agent.data.stream import normalize_finnhub, normalize_yahoo
+
+    tick = normalize_yahoo({"id": "aapl", "price": 315.5, "change_percent": -0.3})
+    assert tick["ticker"] == "AAPL" and tick["price"] == 315.5 and tick["change_pct"] == -0.3
+    # camelCase variant + missing change
+    tick = normalize_yahoo({"id": "MSFT", "price": 385, "changePercent": 0.2})
+    assert tick["change_pct"] == 0.2
+    assert normalize_yahoo({"id": "AAPL"}) is None            # no price
+    assert normalize_yahoo({"price": 1.0}) is None            # no ticker
+
+    ticks = normalize_finnhub(
+        {"type": "trade", "data": [{"s": "NVDA", "p": 210.5, "v": 10}, {"s": "AMD", "p": 155.1}]}
+    )
+    assert [(t["ticker"], t["price"]) for t in ticks] == [("NVDA", 210.5), ("AMD", 155.1)]
+    assert normalize_finnhub({"type": "ping"}) == []
+
+
+def test_price_hub_fanout():
+    import asyncio
+
+    from stock_agent.data.stream import PriceHub
+
+    async def scenario():
+        hub = PriceHub()
+        q1, q2 = hub.attach(), hub.attach()
+        tick = {"ticker": "AAPL", "price": 316.0, "change_pct": None, "at": "t"}
+        hub.push(tick)
+        assert hub.latest["AAPL"]["price"] == 316.0
+        assert q1.get_nowait() == tick and q2.get_nowait() == tick
+        hub.detach(q2)
+        hub.push({**tick, "price": 317.0})
+        assert q1.get_nowait()["price"] == 317.0
+        assert q2.empty()                                     # detached client gets nothing
+
+    asyncio.run(scenario())
+
+
 def test_positions_as_of_time(session):
     p = service.create_portfolio(session, "test", 100_000)
     early = datetime(2024, 1, 1, tzinfo=timezone.utc)
