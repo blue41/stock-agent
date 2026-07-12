@@ -259,8 +259,10 @@ function updateTradeLock() {
 
 async function refreshDetail() {
   if (!state.portfolio) { renderDetail(null); return; }
-  try { renderDetail(state.detail = await api("/api/portfolios/" + encodeURIComponent(state.portfolio))); }
-  catch { /* keep last frame */ }
+  try {
+    renderDetail(state.detail = await api("/api/portfolios/" + encodeURIComponent(state.portfolio)));
+    wsSubscribe();   // keep the live stream covering all held tickers
+  } catch { /* keep last frame */ }
 }
 
 function renderDetail(d) {
@@ -317,6 +319,7 @@ async function loadChart() {
     const chg = q && q.change_pct != null ? `  ${fmtMoney(q.price)}  ${fmtPct(q.change_pct)}` : "";
     $("chartTitle").textContent = title + chg;
     drawChart();
+    wsSubscribe();   // stream the newly charted ticker too
   } catch (e) {
     $("chartTitle").textContent = `${state.ticker} — ${e.message}`;
   } finally {
@@ -435,6 +438,57 @@ function drawChart() {
     cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden");
     tip.style.display = "none";
   });
+}
+
+/* ---------------- live price stream (WS push; polling stays as fallback) --- */
+let ws = null, chartRedrawPending = false;
+
+function wsSubscribe() {
+  if (!ws || ws.readyState !== 1) return;
+  const tickers = new Set([state.ticker]);
+  for (const p of (state.detail?.positions || [])) tickers.add(p.ticker);
+  ws.send(JSON.stringify({ subscribe: [...tickers] }));
+}
+
+function wsConnect() {
+  try {
+    ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/prices");
+  } catch { return; }
+  ws.onopen = wsSubscribe;
+  ws.onmessage = e => { try { onTick(JSON.parse(e.data)); } catch { /* ignore */ } };
+  ws.onclose = () => { ws = null; setTimeout(wsConnect, 5000); };  // auto-reconnect
+}
+
+function onTick(t) {
+  if (!t || !t.ticker || typeof t.price !== "number") return;
+  // charted ticker → move the live end of the line (throttled redraw)
+  if (t.ticker === state.ticker && state.points.length) {
+    state.points[state.points.length - 1].close = t.price;
+    if (!chartRedrawPending) {
+      chartRedrawPending = true;
+      setTimeout(() => { chartRedrawPending = false; drawChart(); }, 400);
+    }
+  }
+  // positions & tiles → recompute locally, no round trip
+  const d = state.detail;
+  if (!d) return;
+  let changed = false;
+  for (const p of d.positions) {
+    if (p.ticker !== t.ticker) continue;
+    p.price = t.price;
+    p.market_value = p.quantity * t.price;
+    const basis = p.avg_cost * p.quantity;
+    p.unrealized_pl = p.market_value - basis;
+    p.unrealized_pl_pct = basis ? p.unrealized_pl / basis * 100 : null;
+    changed = true;
+  }
+  if (changed) {
+    d.holdings_value = d.positions.reduce((s, p) => s + (p.market_value || 0), 0);
+    d.total_value = d.cash + d.holdings_value;
+    d.total_pl = d.total_value - d.initial_cash;
+    d.total_pl_pct = d.initial_cash ? d.total_pl / d.initial_cash * 100 : null;
+    renderDetail(d);
+  }
 }
 
 /* ---------------- trading ---------------- */
@@ -620,9 +674,10 @@ window.addEventListener("resize", drawChart);
   $("tickerInput").value = state.ticker;
   await loadAccounts();
   await loadPortfolios();
+  wsConnect();                          // push-based live prices (tier 2/3)
   await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshAIStatus(), refreshJournal()]);
-  setInterval(refreshDetail, 10_000);   // live position P/L
-  setInterval(loadChart, 60_000);       // live chart refresh
+  setInterval(refreshDetail, 3_000);    // fallback polling — position P/L
+  setInterval(loadChart, 60_000);       // full chart refresh (bars)
   setInterval(refreshAITrades, 60_000); // scheduled AI trades appear without reload
   setInterval(refreshAIStatus, 30_000); // auto-trade countdown/status
   setInterval(refreshJournal, 60_000);  // journal/timeline stays fresh

@@ -16,17 +16,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..config import load_config
 from ..data.market import MarketDataError, Quote, get_quote
+from ..data.stream import PriceHub
 from ..db.models import TradeSide
 from ..db.session import get_session, init_engine
 from ..portfolio import service
 
 log = logging.getLogger("stock_agent.autotrade")
+
+price_hub = PriceHub()
 
 app = FastAPI(title="stock-agent dashboard")
 
@@ -35,7 +38,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Short-lived quote cache (UI polls every few seconds)
 # --------------------------------------------------------------------------- #
-_QUOTE_TTL = 5.0
+_QUOTE_TTL = 2.0
 _quote_cache: dict[str, tuple[float, Quote]] = {}
 _cache_lock = Lock()
 
@@ -330,6 +333,58 @@ def history(ticker: str, range: str = "1D") -> dict:
             for ts, v in closes.items()
         ],
     }
+
+
+# --------------------------------------------------------------------------- #
+# Live price stream (WebSocket push to the dashboard)
+# --------------------------------------------------------------------------- #
+@app.websocket("/ws/prices")
+async def ws_prices(ws: WebSocket) -> None:
+    """Push live ticks. Client sends {"subscribe": ["AAPL", ...]} (replaceable);
+    server pushes {"ticker", "price", "change_pct", "at"} as ticks arrive."""
+    await ws.accept()
+    q = price_hub.attach()
+
+    async def sender() -> None:
+        while True:
+            await ws.send_json(await q.get())
+
+    send_task = asyncio.create_task(sender())
+    try:
+        while True:
+            data = await ws.receive_json()
+            subs = [s for s in (data.get("subscribe") or []) if isinstance(s, str)][:50]
+            if subs:
+                await price_hub.subscribe(subs)
+                for t in subs:  # replay latest known tick immediately
+                    tick = price_hub.latest.get(t.strip().upper())
+                    if tick:
+                        try:
+                            q.put_nowait(tick)
+                        except asyncio.QueueFull:
+                            pass
+    except WebSocketDisconnect:
+        pass
+    finally:
+        send_task.cancel()
+        price_hub.detach(q)
+
+
+@app.post("/api/dev/tick")
+def dev_tick(body: dict) -> dict:
+    """Inject a synthetic tick (testing only; requires STOCK_AGENT_DEV=1)."""
+    import os
+
+    if os.getenv("STOCK_AGENT_DEV") != "1":
+        raise HTTPException(404, "Not Found")
+    tick = {
+        "ticker": str(body["ticker"]).upper(),
+        "price": float(body["price"]),
+        "change_pct": body.get("change_pct"),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    price_hub.push(tick)
+    return tick
 
 
 # --------------------------------------------------------------------------- #

@@ -52,9 +52,67 @@ def _yf():
     return yf
 
 
+# Company names change ~never; cache them so fast quote paths skip the slow
+# yfinance .get_info() call.
+_name_cache: dict[str, tuple[str | None, str | None]] = {}
+
+
+def _finnhub_quote(ticker: str) -> Quote | None:
+    """Real-time US quote via Finnhub, when FINNHUB_API_KEY is set.
+
+    Returns None (→ fall back to Yahoo) for non-US symbols (suffixed tickers),
+    unknown symbols, or any failure.
+    """
+    import json
+    import os
+    import urllib.parse
+    import urllib.request
+
+    token = os.getenv("FINNHUB_API_KEY")
+    if not token or "." in ticker:  # suffix (SHOP.TO, 7203.T…) = not US
+        return None
+    url = (
+        "https://finnhub.io/api/v1/quote?symbol="
+        f"{urllib.parse.quote(ticker)}&token={urllib.parse.quote(token)}"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            d = json.load(r)
+        price, prev = d.get("c"), d.get("pc")
+        if not price:  # Finnhub returns 0 for unknown symbols
+            return None
+        name, currency = _name_cache.get(ticker, (None, None))
+        if ticker not in _name_cache:
+            try:
+                info = _yf().Ticker(ticker).get_info()
+                name = info.get("shortName") or info.get("longName")
+                currency = info.get("currency")
+            except Exception:
+                pass
+            _name_cache[ticker] = (name, currency)
+        return Quote(
+            ticker=ticker,
+            price=float(price),
+            currency=currency or "USD",
+            name=name,
+            previous_close=float(prev) if prev else None,
+            as_of=None,
+        )
+    except Exception:
+        return None
+
+
 def get_quote(ticker: str) -> Quote:
-    """Latest available price for a symbol."""
+    """Latest available price for a symbol.
+
+    Provider order: Finnhub (real-time, US, needs FINNHUB_API_KEY) → Yahoo.
+    """
     ticker = ticker.strip().upper()
+
+    quote = _finnhub_quote(ticker)
+    if quote is not None:
+        return quote
+
     yf = _yf()
     t = yf.Ticker(ticker)
 
