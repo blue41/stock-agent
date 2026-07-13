@@ -60,6 +60,7 @@ def cached_quote(ticker: str) -> Quote:
 # Auto-trading scheduler
 # --------------------------------------------------------------------------- #
 _ai_status: dict = {
+    "panel": False,          # show the AI Trader panel in the dashboard
     "auto": False,
     "reason": None,          # why auto-trading is off / what it's waiting for
     "interval_min": None,    # [lo, hi]
@@ -114,6 +115,7 @@ async def _startup() -> None:
         service.ensure_base_accounts(s)
 
     cfg = load_config()
+    _ai_status["panel"] = cfg.show_ai_panel
     _ai_status["market_hours_only"] = cfg.ai_market_hours_only
     if cfg.ai_interval_min is None:
         _ai_status["reason"] = "STOCK_AGENT_AI_INTERVAL not set"
