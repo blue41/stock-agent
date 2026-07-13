@@ -26,6 +26,11 @@ class Config:
     # (uniform random). None = auto-trading off.
     ai_interval_min: tuple[int, int] | None
     ai_market_hours_only: bool
+    # Show the AI Trader panel in the dashboard (Run button, trade log,
+    # auto-trade status). Off by default: external schedulers drive the AI
+    # via /api/ai/run or `stock-agent ai-run`; the AI account itself stays
+    # visible in the account switcher regardless.
+    show_ai_panel: bool
 
     @property
     def db_url(self) -> str:
@@ -60,4 +65,5 @@ def load_config() -> Config:
         ai_interval_min=_parse_interval(os.getenv("STOCK_AGENT_AI_INTERVAL", "")),
         ai_market_hours_only=os.getenv("STOCK_AGENT_AI_MARKET_HOURS_ONLY", "1")
         not in ("0", "false", "no"),
+        show_ai_panel=os.getenv("STOCK_AGENT_AI_PANEL", "0") in ("1", "true", "yes"),
     )

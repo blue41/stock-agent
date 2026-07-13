@@ -152,8 +152,9 @@
     </div>
   </div>
 
-  <!-- AI trader -->
-  <div class="card" style="margin-top:10px">
+  <!-- AI trader (hidden unless STOCK_AGENT_AI_PANEL=1 — external schedulers
+       drive the AI; the AI account stays in the switcher regardless) -->
+  <div class="card" id="aiCard" hidden style="margin-top:10px">
     <h2>AI Trader <span style="font-weight:400">· its own account, managed by Claude · virtual money</span></h2>
     <div class="trade">
       <div class="row">
@@ -612,9 +613,14 @@ $("jAdd").addEventListener("click", async () => {
 $("jBody").addEventListener("keydown", e => { if (e.key === "Enter") $("jAdd").click(); });
 
 /* ---------------- AI trader ---------------- */
+let aiPanelEnabled = false;
+
 async function refreshAIStatus() {
   try {
     const s = await api("/api/ai/status");
+    aiPanelEnabled = !!s.panel;
+    $("aiCard").hidden = !aiPanelEnabled;
+    if (!aiPanelEnabled) return;      // panel hidden → nothing else to render
     const el = $("aiAuto");
     if (s.auto) {
       const next = s.next_run_at ? new Date(s.next_run_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "…";
@@ -630,6 +636,7 @@ async function refreshAIStatus() {
 }
 
 async function refreshAITrades() {
+  if (!aiPanelEnabled) return;
   try {
     const r = await fetch("/api/ai/trades", { headers: authHeaders(aiAccountName()) });
     if (r.status === 401) {
@@ -732,7 +739,8 @@ window.addEventListener("resize", drawChart);
   await loadAccounts();
   await loadPortfolios();
   wsConnect();                          // push-based live prices (tier 2/3)
-  await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshAIStatus(), refreshJournal()]);
+  await refreshAIStatus();              // resolves the AI-panel flag first
+  await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshJournal()]);
   setInterval(refreshDetail, 3_000);    // fallback polling — position P/L
   setInterval(loadChart, 60_000);       // full chart refresh (bars)
   setInterval(refreshAITrades, 60_000); // scheduled AI trades appear without reload
