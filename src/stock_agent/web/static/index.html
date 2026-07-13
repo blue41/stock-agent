@@ -509,13 +509,58 @@ async function doTrade(side) {
   } catch (e) { msg.className = "err"; msg.textContent = e.message; }
 }
 
+/* ---------------- per-account tokens (opt-in privacy "login") -------------- */
+const acctTokens = JSON.parse(localStorage.getItem("acctTokens") || "{}");
+// migrate the old single AI-token key
+if (localStorage.getItem("aiToken")) {
+  acctTokens["__ai__"] = localStorage.getItem("aiToken");
+  localStorage.removeItem("aiToken");
+}
+const aiAccountName = () => (state.accounts.find(a => a.kind === "AI") || {}).name;
+function tokenFor(account) {
+  if (acctTokens[account]) return acctTokens[account];
+  if (account === aiAccountName() && acctTokens["__ai__"]) return acctTokens["__ai__"];
+  return null;
+}
+function authHeaders(account) {
+  const t = tokenFor(account);
+  return t ? { "Authorization": "Bearer " + t } : {};
+}
+function promptToken(account) {
+  const t = prompt(`Account "${account}" is token-protected. Paste its token (sa_…):`);
+  if (!t) return false;
+  acctTokens[account] = t.trim();
+  localStorage.setItem("acctTokens", JSON.stringify(acctTokens));
+  return true;
+}
+
 /* ---------------- journal / timeline ---------------- */
 const KIND_BADGE = { ai_round: "🤖 AI round", trade: "↔ Trade", activity: "⚙ Activity", note: "✎ Note" };
+
+function renderLockedJournal() {
+  const list = $("jList");
+  list.replaceChildren();
+  $("jEmpty").hidden = true;
+  const box = document.createElement("div");
+  box.style.cssText = "color:var(--muted);font-size:13px;display:flex;align-items:center;gap:8px";
+  const t = document.createElement("span");
+  t.textContent = "🔒 This account's journal is private.";
+  const b = document.createElement("button");
+  b.textContent = "Unlock with token";
+  b.style.cssText = "font:inherit;font-size:12px;padding:4px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface-1);color:var(--text-primary);cursor:pointer";
+  b.addEventListener("click", () => { if (promptToken(state.account)) refreshJournal(); });
+  box.append(t, b);
+  list.appendChild(box);
+}
 
 async function refreshJournal() {
   if (!state.account) { $("jList").replaceChildren(); $("jEmpty").hidden = false; return; }
   try {
-    const items = await api("/api/journal?account=" + encodeURIComponent(state.account));
+    const r = await fetch("/api/journal?account=" + encodeURIComponent(state.account),
+                          { headers: authHeaders(state.account) });
+    if (r.status === 401) { renderLockedJournal(); return; }
+    if (!r.ok) return;
+    const items = await r.json();
     const list = $("jList");
     list.replaceChildren();
     $("jEmpty").hidden = items.length > 0;
@@ -551,9 +596,15 @@ $("jAdd").addEventListener("click", async () => {
   msg.textContent = "";
   if (!body) return;
   if (!state.account) { msg.textContent = "Select an account first."; return; }
+  const post = () => fetch("/api/journal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders(state.account) },
+    body: JSON.stringify({ account: state.account, body }),
+  });
   try {
-    await api("/api/journal", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ account: state.account, body }) });
+    let r = await post();
+    if (r.status === 401 && promptToken(state.account)) r = await post();
+    if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || r.statusText); }
     $("jBody").value = "";
     refreshJournal();
   } catch (e) { msg.textContent = e.message; }
@@ -580,9 +631,18 @@ async function refreshAIStatus() {
 
 async function refreshAITrades() {
   try {
-    const rows = await api("/api/ai/trades");
+    const r = await fetch("/api/ai/trades", { headers: authHeaders(aiAccountName()) });
+    if (r.status === 401) {
+      $("aiBody").replaceChildren();
+      $("aiEmpty").textContent = "🔒 The AI's trade log is private — unlock with the agent token (click Run, or view its journal).";
+      $("aiEmpty").hidden = false;
+      return;
+    }
+    if (!r.ok) return;
+    const rows = await r.json();
     const body = $("aiBody");
     body.replaceChildren();
+    $("aiEmpty").textContent = "No AI trades yet — run a round above (needs ANTHROPIC_API_KEY on the server).";
     $("aiEmpty").hidden = rows.length > 0;
     for (const t of rows) {
       const tr = document.createElement("tr");
@@ -603,14 +663,11 @@ async function refreshAITrades() {
 }
 
 async function aiRunRequest(retry = true) {
-  const headers = { "Content-Type": "application/json" };
-  const tok = localStorage.getItem("aiToken");
-  if (tok) headers["Authorization"] = "Bearer " + tok;
+  const ai = aiAccountName();
+  const headers = { "Content-Type": "application/json", ...authHeaders(ai) };
   const r = await fetch("/api/ai/run", { method: "POST", headers, body: "{}" });
   if (r.status === 401 && retry) {
-    const t = prompt("This AI account is token-protected. Paste the agent token (sa_…):");
-    if (!t) throw new Error("Token required.");
-    localStorage.setItem("aiToken", t.trim());
+    if (!promptToken(ai)) throw new Error("Token required.");
     return aiRunRequest(false);
   }
   if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || r.statusText); }

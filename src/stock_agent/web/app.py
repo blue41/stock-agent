@@ -161,7 +161,8 @@ class TradeRequest(BaseModel):
 # --------------------------------------------------------------------------- #
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+    # Revalidate on every load so UI upgrades apply without a hard refresh.
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/accounts")
@@ -391,21 +392,34 @@ def dev_tick(body: dict) -> dict:
 # Journal & activity timeline
 # --------------------------------------------------------------------------- #
 @app.get("/api/journal")
-def journal_timeline(account: str, limit: int = 50) -> list[dict]:
-    """Unified feed: journal entries + activity + trades, newest first."""
+def journal_timeline(
+    account: str, limit: int = 50, authorization: str | None = Header(None)
+) -> list[dict]:
+    """Unified feed: journal entries + activity + trades, newest first.
+
+    Journals are per-account private: if the account has a token issued, the
+    matching Bearer token is required to read (or write) it.
+    """
     with get_session() as s:
         try:
             acct = service.get_account(s, account)
         except service.PortfolioError as exc:
             raise HTTPException(404, str(exc))
+        _require_account_auth(s, acct, authorization)
         return service.timeline(s, acct, limit=min(limit, 200))
 
 
 @app.post("/api/journal")
-def journal_add(body: CreateJournalNote) -> dict:
+def journal_add(
+    body: CreateJournalNote, authorization: str | None = Header(None)
+) -> dict:
     with get_session() as s:
         try:
             acct = service.get_account(s, body.account)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        _require_account_auth(s, acct, authorization)
+        try:
             e = service.add_journal_entry(s, acct, body.body, title=body.title)
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
@@ -423,10 +437,9 @@ def _ai_portfolio(s):
     return folios[0]
 
 
-def _require_ai_auth(s, authorization: str | None) -> None:
-    """If the AI account has a token issued, require it (Bearer). If no token
-    was ever issued, the endpoint stays open for local use."""
-    acct = service.get_ai_account(s)
+def _require_account_auth(s, acct, authorization: str | None) -> None:
+    """Opt-in privacy: if the account has a token issued, require it (Bearer).
+    If no token was ever issued, the endpoint stays open for local use."""
     if not acct.api_token_hash:
         return
     token = (authorization or "").removeprefix("Bearer").strip()
@@ -434,9 +447,13 @@ def _require_ai_auth(s, authorization: str | None) -> None:
     if not authed or authed.id != acct.id:
         raise HTTPException(
             401,
-            "This endpoint requires the AI agent's token: "
-            "Authorization: Bearer <token>  (issue one with `stock-agent token issue`).",
+            f"Account '{acct.name}' is token-protected: send Authorization: "
+            "Bearer <token> (issue one with `stock-agent token issue <account>`).",
         )
+
+
+def _require_ai_auth(s, authorization: str | None) -> None:
+    _require_account_auth(s, service.get_ai_account(s), authorization)
 
 
 @app.post("/api/ai/run")
@@ -463,9 +480,10 @@ def ai_status() -> dict:
 
 
 @app.get("/api/ai/trades")
-def ai_trades(limit: int = 20) -> list[dict]:
-    """The AI fund's recent trades, with rationale."""
+def ai_trades(limit: int = 20, authorization: str | None = Header(None)) -> list[dict]:
+    """The AI fund's recent trades, with rationale (token-gated like its journal)."""
     with get_session() as s:
+        _require_ai_auth(s, authorization)
         p = _ai_portfolio(s)
         trades = sorted(p.trades, key=lambda t: t.executed_at, reverse=True)[:limit]
         return [
