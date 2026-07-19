@@ -107,12 +107,32 @@ async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
             log.warning("auto-trade round failed: %s", exc)
 
 
+async def _order_queue_loop() -> None:
+    """Fill queued orders when the market opens (checked every 30s)."""
+    from ..data.market import is_us_market_open
+
+    while True:
+        try:
+            if is_us_market_open():
+                def _process():
+                    with get_session() as s:
+                        return service.process_pending_orders(s)
+
+                done = await asyncio.to_thread(_process)
+                for o in done:
+                    log.info("queued order #%s → %s", o.id, o.status.value)
+        except Exception as exc:
+            log.warning("order queue processing error: %s", exc)
+        await asyncio.sleep(30)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     init_engine()
     # Default human account + the AI trader account (with its own fund).
     with get_session() as s:
         service.ensure_base_accounts(s)
+    asyncio.create_task(_order_queue_loop())
 
     cfg = load_config()
     _ai_status["panel"] = cfg.show_ai_panel
@@ -268,6 +288,10 @@ def portfolio_detail(name: str) -> dict:
 
 @app.post("/api/trade")
 def trade(body: TradeRequest) -> dict:
+    """Execute at the live price — or, when the market is closed, queue the
+    order to fill at the open."""
+    from ..db.models import PendingOrder
+
     try:
         side = TradeSide(body.side.upper())
     except ValueError:
@@ -275,18 +299,70 @@ def trade(body: TradeRequest) -> dict:
     with get_session() as s:
         try:
             p = service.get_portfolio(s, body.portfolio)
-            t = service.execute_trade(s, p, body.ticker, side, body.quantity)
+            result = service.place_order(s, p, body.ticker, side, body.quantity)
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
         except MarketDataError as exc:
             raise HTTPException(502, str(exc))
+        if isinstance(result, PendingOrder):
+            return {
+                "queued": True,
+                "order_id": result.id,
+                "ticker": result.ticker,
+                "side": result.side.value,
+                "quantity": result.quantity,
+                "cash": service.cash_balance(p),
+            }
         return {
-            "ticker": t.ticker,
-            "side": t.side.value,
-            "quantity": t.quantity,
-            "price": t.price,
+            "queued": False,
+            "ticker": result.ticker,
+            "side": result.side.value,
+            "quantity": result.quantity,
+            "price": result.price,
             "cash": service.cash_balance(p),
         }
+
+
+@app.get("/api/orders")
+def list_orders(portfolio: str) -> list[dict]:
+    """Queued orders for a portfolio (awaiting market open)."""
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, portfolio)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+        return [
+            {
+                "id": o.id,
+                "ticker": o.ticker,
+                "side": o.side.value,
+                "quantity": o.quantity,
+                "created_at": o.created_at.isoformat(),
+            }
+            for o in service.list_pending_orders(s, p)
+        ]
+
+
+@app.delete("/api/orders/{order_id}")
+def cancel_order(order_id: int) -> dict:
+    from ..db.models import PendingOrder
+
+    with get_session() as s:
+        order = s.get(PendingOrder, order_id)
+        if not order:
+            raise HTTPException(404, f"No order #{order_id}.")
+        try:
+            service.cancel_order(s, order)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        return {"id": order_id, "status": "CANCELLED"}
+
+
+@app.get("/api/market")
+def market_status() -> dict:
+    from ..data.market import is_us_market_open
+
+    return {"open": is_us_market_open()}
 
 
 @app.get("/api/quote/{ticker}")
@@ -336,6 +412,68 @@ def history(ticker: str, range: str = "1D") -> dict:
             for ts, v in closes.items()
         ],
     }
+
+
+# --------------------------------------------------------------------------- #
+# Performance (windowed gain/loss + value series for the chart)
+# --------------------------------------------------------------------------- #
+@app.get("/api/performance")
+def performance_api(
+    portfolio: str,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict:
+    from datetime import date as _date
+
+    from ..portfolio import performance as perf
+
+    def parse(v: str) -> _date:
+        try:
+            return datetime.strptime(v, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(400, f"Invalid date '{v}'; use YYYY-MM-DD.")
+
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, portfolio)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+
+        end = parse(date_to) if date_to else _date.today()
+        if date_from:
+            start = parse(date_from)
+        else:  # "All": since the portfolio existed (or its earliest trade)
+            candidates = [p.created_at.date()] + [t.executed_at.date() for t in p.trades]
+            start = min(candidates)
+        if end < start:
+            raise HTTPException(400, "date_to must be on or after date_from.")
+        if (end - start).days > 1100:
+            raise HTTPException(400, "Window too large (max ~3 years).")
+
+        report = perf.performance(p, start, end)
+        series = perf.value_series(p, start, end)
+        return {
+            "portfolio": report.portfolio,
+            "start": report.start.isoformat(),
+            "end": report.end.isoformat(),
+            "start_value": report.start_value,
+            "end_value": report.end_value,
+            "total_gain": report.total_gain,
+            "total_gain_pct": report.total_gain_pct,
+            "by_ticker": [
+                {
+                    "ticker": t.ticker,
+                    "start_value": t.start_value,
+                    "end_value": t.end_value,
+                    "net_invested": t.net_invested,
+                    "gain": t.gain,
+                    "gain_pct": t.gain_pct,
+                }
+                for t in report.by_ticker
+                if t.start_value or t.end_value or t.net_invested
+            ],
+            "series": series,
+        }
 
 
 # --------------------------------------------------------------------------- #

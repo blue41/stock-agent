@@ -11,8 +11,17 @@ and tested without a network dependency installed.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime
 from functools import lru_cache
+from zoneinfo import ZoneInfo
+
+_ET = ZoneInfo("America/New_York")
+
+
+def is_us_market_open(now: datetime | None = None) -> bool:
+    """Mon-Fri 9:30-16:00 ET. (Does not account for exchange holidays.)"""
+    now = (now or datetime.now(_ET)).astimezone(_ET)
+    return now.weekday() < 5 and dtime(9, 30) <= now.time() < dtime(16, 0)
 
 
 class MarketDataError(RuntimeError):

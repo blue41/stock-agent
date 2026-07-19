@@ -211,6 +211,78 @@ def test_us_market_hours():
     assert not is_us_market_open(datetime(2026, 7, 11, 12, 0, tzinfo=et))  # Saturday
 
 
+def test_order_queue_fill_and_cancel(session, monkeypatch):
+    from stock_agent.db.models import OrderStatus, PendingOrder, Trade
+    from stock_agent.portfolio import service as svc
+
+    # deterministic quotes: no network
+    class Q:
+        price = 100.0
+    monkeypatch.setattr(svc, "get_quote", lambda t: Q())
+
+    p = service.create_portfolio(session, "queue2", 10_000)
+
+    # market open → executes immediately as a Trade
+    t = service.place_order(session, p, "NVDA", TradeSide.BUY, 1, market_open=True)
+    assert isinstance(t, Trade) and t.price == pytest.approx(100.0)
+
+    # market closed → queues a PendingOrder
+    o1 = service.place_order(session, p, "AAPL", TradeSide.BUY, 10, market_open=False)
+    assert isinstance(o1, PendingOrder)
+
+    # queue-time soft checks
+    with pytest.raises(service.PortfolioError):  # invalid quantity
+        service.place_order(session, p, "MSFT", TradeSide.BUY, 0, market_open=False)
+    with pytest.raises(service.PortfolioError):  # oversell (nothing held)
+        service.place_order(session, p, "MSFT", TradeSide.SELL, 5, market_open=False)
+    with pytest.raises(service.PortfolioError):  # cash check (999*100 > 10k)
+        service.place_order(session, p, "AAPL", TradeSide.BUY, 999, market_open=False)
+
+    assert o1.status is OrderStatus.QUEUED
+    assert len(service.list_pending_orders(session, p)) == 1
+
+    # closed → nothing processes
+    assert service.process_pending_orders(session, market_open=False) == []
+
+    # open → fills at the live quote
+    done = service.process_pending_orders(session, market_open=True)
+    assert [o.status for o in done] == [OrderStatus.FILLED]
+    assert done[0].fill_price == pytest.approx(100.0)
+    pos = service.positions(p)
+    assert pos and pos[0].ticker == "AAPL" and pos[0].quantity == 10
+    assert service.cash_balance(p) == pytest.approx(8_900)  # 10k - 100 NVDA - 1k AAPL
+
+    # cancel path
+    o3 = service.place_order(session, p, "AAPL", TradeSide.SELL, 2, market_open=False)
+    service.cancel_order(session, o3)
+    assert o3.status is OrderStatus.CANCELLED
+    assert service.list_pending_orders(session, p) == []
+    with pytest.raises(service.PortfolioError):  # can't cancel twice
+        service.cancel_order(session, o3)
+
+
+def test_value_series(session, monkeypatch):
+    import pandas as pd
+
+    from datetime import date
+    from stock_agent.portfolio import performance as perf
+
+    p = service.create_portfolio(session, "vs", 10_000)
+    service.execute_trade(
+        session, p, "AAPL", TradeSide.BUY, 10, price=100.0,
+        executed_at=datetime(2026, 7, 14, 15, 0, tzinfo=timezone.utc),
+    )
+    idx = pd.to_datetime(["2026-07-13", "2026-07-14", "2026-07-15", "2026-07-16"])
+    fake = pd.DataFrame({"Close": [100.0, 110.0, 120.0, 130.0]}, index=idx)
+    monkeypatch.setattr(perf, "get_history", lambda t, s, e: fake)
+
+    series = perf.value_series(p, date(2026, 7, 13), date(2026, 7, 16), tz=timezone.utc)
+    values = [s["value"] for s in series]
+    assert values[0] == pytest.approx(10_000)            # before the buy: all cash
+    assert values[1] == pytest.approx(9_000 + 10 * 110)  # buy day, priced at close
+    assert values[3] == pytest.approx(9_000 + 10 * 130)  # gains tracked daily
+
+
 def test_stream_normalizers():
     from stock_agent.data.stream import normalize_finnhub, normalize_yahoo
 

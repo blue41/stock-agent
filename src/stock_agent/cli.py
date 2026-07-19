@@ -25,6 +25,8 @@ token_app = typer.Typer(help="API tokens for agents/accounts.", no_args_is_help=
 app.add_typer(token_app, name="token")
 journal_app = typer.Typer(help="Per-account journal & activity log.", no_args_is_help=True)
 app.add_typer(journal_app, name="journal")
+orders_app = typer.Typer(help="Queued orders (placed while the market was closed).", no_args_is_help=True)
+app.add_typer(orders_app, name="orders")
 
 console = Console()
 
@@ -173,6 +175,61 @@ def journal_add(
     console.print(f"Noted in [bold]{name}[/bold]'s journal.")
 
 
+@orders_app.command("list")
+def orders_list():
+    """Show all queued orders."""
+    init_engine()
+    with get_session() as s:
+        orders = service.list_pending_orders(s)
+        if not orders:
+            console.print("No queued orders.")
+            return
+        for o in orders:
+            console.print(
+                f"  #{o.id}  {o.side.value} {o.quantity:g} {o.ticker}  "
+                f"({o.portfolio.name}, queued {o.created_at:%b %d %H:%M})"
+            )
+
+
+@orders_app.command("cancel")
+def orders_cancel(order_id: int):
+    """Cancel a queued order."""
+    from .db.models import PendingOrder
+
+    init_engine()
+    with get_session() as s:
+        order = s.get(PendingOrder, order_id)
+        if not order:
+            console.print(f"[red]No order #{order_id}.[/red]")
+            raise typer.Exit(1)
+        try:
+            service.cancel_order(s, order)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+    console.print(f"Order #{order_id} cancelled.")
+
+
+@orders_app.command("flush")
+def orders_flush():
+    """Fill queued orders now (only acts while the market is open)."""
+    from .data.market import is_us_market_open
+
+    init_engine()
+    with get_session() as s:
+        if not is_us_market_open():
+            console.print("Market is closed — orders stay queued.")
+            raise typer.Exit(0)
+        done = service.process_pending_orders(s)
+    if not done:
+        console.print("Nothing to fill.")
+        return
+    for o in done:
+        mark = "[green]✓[/green]" if o.status.value == "FILLED" else f"[red]✗ {o.error}[/red]"
+        px = f" @ {_money(o.fill_price)}" if o.fill_price else ""
+        console.print(f"  {mark} #{o.id} {o.side.value} {o.quantity:g} {o.ticker}{px}")
+
+
 @app.command("ai-run")
 def ai_run(
     watchlist: str = typer.Option(
@@ -284,18 +341,30 @@ def sell(
 
 
 def _trade(portfolio: str, ticker: str, quantity: float, side: TradeSide, price: float | None):
+    from .db.models import PendingOrder
+
     init_engine()
     with get_session() as s:
         try:
             p = service.get_portfolio(s, portfolio)
-            trade = service.execute_trade(s, p, ticker, side, quantity, price=price)
+            if price is not None:  # explicit price → execute immediately at it
+                result = service.execute_trade(s, p, ticker, side, quantity, price=price)
+            else:  # market order → queue when the market is closed
+                result = service.place_order(s, p, ticker, side, quantity)
         except (service.PortfolioError,) as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
+        if isinstance(result, PendingOrder):
+            console.print(
+                f"Market closed — [bold]queued[/bold] {side.value} "
+                f"{result.quantity:g} {result.ticker} (order #{result.id}); "
+                f"it will execute at the open. Cancel with: stock-agent orders cancel {result.id}"
+            )
+            return
         verb = "Bought" if side is TradeSide.BUY else "Sold"
         console.print(
-            f"{verb} [bold]{trade.quantity:g} {trade.ticker}[/bold] "
-            f"@ {_money(trade.price)}  →  cash now {_money(service.cash_balance(p))}"
+            f"{verb} [bold]{result.quantity:g} {result.ticker}[/bold] "
+            f"@ {_money(result.price)}  →  cash now {_money(service.cash_balance(p))}"
         )
 
 

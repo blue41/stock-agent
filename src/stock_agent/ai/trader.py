@@ -9,8 +9,6 @@ touches a real brokerage, and it is a simulation/education feature, not advice.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time as dtime
-from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
@@ -22,13 +20,8 @@ from .analyst import AIUnavailableError, build_snapshot
 
 DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "SPY"]
 
-_ET = ZoneInfo("America/New_York")
-
-
-def is_us_market_open(now: datetime | None = None) -> bool:
-    """Mon-Fri 9:30-16:00 ET. (Does not account for exchange holidays.)"""
-    now = (now or datetime.now(_ET)).astimezone(_ET)
-    return now.weekday() < 5 and dtime(9, 30) <= now.time() < dtime(16, 0)
+# Re-exported for existing callers; the implementation lives in data.market.
+from ..data.market import is_us_market_open  # noqa: E402,F401
 
 TRADER_SYSTEM = (
     "You are managing a simulated stock portfolio with virtual money using real "
