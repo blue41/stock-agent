@@ -125,3 +125,39 @@ class Trade(Base):
         if self.side is TradeSide.BUY:
             return -(gross + self.fees)
         return gross - self.fees
+
+
+class OrderStatus(str, enum.Enum):
+    QUEUED = "QUEUED"
+    FILLED = "FILLED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class PendingOrder(Base):
+    """An order placed while the market was closed, awaiting the open.
+
+    Queued orders are market orders: they fill at the live price when the
+    market opens (validated against cash/holdings at fill time, not queue
+    time). Cash is not reserved while queued.
+    """
+
+    __tablename__ = "pending_orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="CASCADE"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(String(20))
+    side: Mapped[TradeSide] = mapped_column(Enum(TradeSide))
+    quantity: Mapped[float] = mapped_column(Float)
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    status: Mapped[OrderStatus] = mapped_column(
+        Enum(OrderStatus), default=OrderStatus.QUEUED, index=True
+    )
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    fill_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    portfolio: Mapped[Portfolio] = relationship()

@@ -9,9 +9,9 @@ reflects investment performance, not just balance movement.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone, tzinfo as _tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo as _tzinfo
 
-from ..data.market import close_price_on_or_before
+from ..data.market import MarketDataError, close_price_on_or_before, get_history
 from ..db.models import Portfolio, TradeSide
 from .service import cash_balance, positions
 
@@ -79,6 +79,50 @@ def _portfolio_value_at(portfolio: Portfolio, as_of: datetime, d: date) -> tuple
         per_ticker[pos.ticker] = pos.quantity * px
     holdings_value = sum(per_ticker.values())
     return cash + holdings_value, per_ticker
+
+
+def value_series(
+    portfolio: Portfolio, start: date, end: date, tz: _tzinfo | None = None
+) -> list[dict]:
+    """Daily total portfolio value (cash + holdings) across the window.
+
+    One history fetch per ticker; holdings are reconstructed from the trade
+    ledger per day, priced at the last close on or before that day.
+    """
+    if end < start:
+        raise ValueError("end date must be on or after start date.")
+
+    tickers = sorted({t.ticker for t in portfolio.trades})
+    closes: dict[str, dict[date, float]] = {}
+    for ticker in tickers:
+        try:
+            df = get_history(ticker, start - timedelta(days=10), end)
+            closes[ticker] = {
+                idx.date(): float(v) for idx, v in df["Close"].dropna().items()
+            }
+        except MarketDataError:
+            closes[ticker] = {}
+
+    def close_on_or_before(ticker: str, day: date) -> float | None:
+        m = closes.get(ticker, {})
+        for back in range(11):
+            px = m.get(day - timedelta(days=back))
+            if px is not None:
+                return px
+        return None
+
+    out: list[dict] = []
+    day = start
+    while day <= end:
+        as_of = _end_of_day(day, tz)
+        total = cash_balance(portfolio, until=as_of)
+        for pos in positions(portfolio, until=as_of):
+            px = close_on_or_before(pos.ticker, day)
+            if px is not None:
+                total += pos.quantity * px
+        out.append({"date": day.isoformat(), "value": total})
+        day += timedelta(days=1)
+    return out
 
 
 def performance(

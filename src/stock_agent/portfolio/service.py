@@ -12,8 +12,17 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..data.market import get_quote
-from ..db.models import Account, AccountKind, JournalEntry, Portfolio, Trade, TradeSide
+from ..data.market import get_quote, is_us_market_open
+from ..db.models import (
+    Account,
+    AccountKind,
+    JournalEntry,
+    OrderStatus,
+    PendingOrder,
+    Portfolio,
+    Trade,
+    TradeSide,
+)
 
 
 class PortfolioError(RuntimeError):
@@ -379,3 +388,136 @@ def _aware(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+# --------------------------------------------------------------------------- #
+# Order queue (market-closed trades wait for the open)
+# --------------------------------------------------------------------------- #
+def place_order(
+    session: Session,
+    portfolio: Portfolio,
+    ticker: str,
+    side: TradeSide,
+    quantity: float,
+    *,
+    note: str | None = None,
+    market_open: bool | None = None,
+) -> Trade | PendingOrder:
+    """Execute immediately if the market is open; otherwise queue for the open.
+
+    Returns a Trade (filled) or a PendingOrder (queued). Queue-time checks are
+    a soft sanity pass against current data; the authoritative validation
+    happens at fill time. (Market hours are US hours — international tickers
+    queue on US-closed periods too.)
+    """
+    if market_open is None:
+        market_open = is_us_market_open()
+    if market_open:
+        return execute_trade(session, portfolio, ticker, side, quantity, note=note)
+
+    if quantity <= 0:
+        raise PortfolioError("Quantity must be positive.")
+    ticker = ticker.strip().upper()
+
+    # Soft sanity checks so obviously-invalid orders are rejected up front.
+    if side is TradeSide.SELL:
+        held = next((p.quantity for p in positions(portfolio) if p.ticker == ticker), 0.0)
+        queued_sells = sum(
+            o.quantity
+            for o in list_pending_orders(session, portfolio)
+            if o.ticker == ticker and o.side is TradeSide.SELL
+        )
+        if quantity + queued_sells > held + 1e-9:
+            raise PortfolioError(
+                f"Cannot queue sell of {quantity} {ticker}; only {held} held "
+                f"({queued_sells} already queued to sell)."
+            )
+    else:
+        try:
+            est = get_quote(ticker).price * quantity
+            if est > cash_balance(portfolio) + 1e-9:
+                raise PortfolioError(
+                    f"Insufficient cash for queued buy (~{est:,.2f} needed)."
+                )
+        except PortfolioError:
+            raise
+        except Exception:
+            pass  # no quote available — validate at fill
+
+    order = PendingOrder(
+        portfolio_id=portfolio.id,
+        ticker=ticker,
+        side=side,
+        quantity=quantity,
+        note=note,
+    )
+    session.add(order)
+    session.flush()
+    if portfolio.account:
+        _log(
+            session,
+            portfolio.account,
+            f"Market closed — queued {side.value} {quantity:g} {ticker} "
+            f"in '{portfolio.name}'; will execute at the open.",
+            "Order queued",
+        )
+    return order
+
+
+def list_pending_orders(
+    session: Session, portfolio: Portfolio | None = None
+) -> list[PendingOrder]:
+    q = select(PendingOrder).where(PendingOrder.status == OrderStatus.QUEUED)
+    if portfolio is not None:
+        q = q.where(PendingOrder.portfolio_id == portfolio.id)
+    return list(session.scalars(q.order_by(PendingOrder.created_at)))
+
+
+def cancel_order(session: Session, order: PendingOrder) -> None:
+    if order.status is not OrderStatus.QUEUED:
+        raise PortfolioError(f"Order {order.id} is {order.status.value}, not QUEUED.")
+    order.status = OrderStatus.CANCELLED
+    order.resolved_at = datetime.now(timezone.utc)
+    session.flush()
+
+
+def process_pending_orders(session: Session, market_open: bool | None = None) -> list[PendingOrder]:
+    """Fill every queued order at live prices (call when the market opens).
+
+    Failures (insufficient cash by fill time, oversell, no market data) mark
+    the order FAILED with the reason — never raised. Returns processed orders.
+    """
+    from ..data.market import MarketDataError
+
+    if market_open is None:
+        market_open = is_us_market_open()
+    if not market_open:
+        return []
+
+    processed: list[PendingOrder] = []
+    for order in list_pending_orders(session):
+        portfolio = session.get(Portfolio, order.portfolio_id)
+        try:
+            trade = execute_trade(
+                session, portfolio, order.ticker, order.side, order.quantity,
+                note=order.note or f"Filled from queued order #{order.id}",
+            )
+            order.status = OrderStatus.FILLED
+            order.fill_price = trade.price
+            outcome = f"filled @ {trade.price:,.2f}"
+        except (PortfolioError, MarketDataError) as exc:
+            order.status = OrderStatus.FAILED
+            order.error = str(exc)[:300]
+            outcome = f"failed: {order.error}"
+        order.resolved_at = datetime.now(timezone.utc)
+        session.flush()
+        if portfolio and portfolio.account:
+            _log(
+                session,
+                portfolio.account,
+                f"Queued order #{order.id} ({order.side.value} {order.quantity:g} "
+                f"{order.ticker}) {outcome}.",
+                "Queued order " + ("filled" if order.status is OrderStatus.FILLED else "failed"),
+            )
+        processed.append(order)
+    return processed
