@@ -518,7 +518,10 @@ async function loadPerf() {
     for (const t of r.by_ticker) {
       const tr = document.createElement("tr");
       const cells = [
-        t.ticker, fmtMoney(t.start_value), fmtMoney(t.end_value), fmtMoney(t.net_invested),
+        t.ticker,
+        t.start_value ? fmtMoney(t.start_value) : "—",   // — = not held at window start
+        t.end_value ? fmtMoney(t.end_value) : "—",       // — = no longer held at window end
+        fmtMoney(t.net_invested),
         `${fmtSigned(t.gain)}${t.gain_pct != null ? " (" + fmtPct(t.gain_pct) + ")" : ""}`,
       ];
       cells.forEach((c, i) => {
