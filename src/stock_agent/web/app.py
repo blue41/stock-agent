@@ -38,7 +38,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Short-lived quote cache (UI polls every few seconds)
 # --------------------------------------------------------------------------- #
-_QUOTE_TTL = 2.0
+# Fresh-enough window for REST quotes. The WebSocket stream carries live
+# ticks, so REST can afford a longer TTL — this keeps us under Yahoo's rate
+# limits with many positions polled by multiple viewers.
+_QUOTE_TTL = 10.0
 _quote_cache: dict[str, tuple[float, Quote]] = {}
 _cache_lock = Lock()
 
@@ -50,7 +53,12 @@ def cached_quote(ticker: str) -> Quote:
         hit = _quote_cache.get(ticker)
         if hit and now - hit[0] < _QUOTE_TTL:
             return hit[1]
-    quote = get_quote(ticker)
+    try:
+        quote = get_quote(ticker)
+    except MarketDataError:
+        if hit:  # upstream hiccup (e.g. rate limit): stale beats an error
+            return hit[1]
+        raise
     with _cache_lock:
         _quote_cache[ticker] = (now, quote)
     return quote
@@ -392,26 +400,50 @@ _RANGES = {
 }
 
 
+_HIST_TTL = 60.0
+_hist_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
 @app.get("/api/history/{ticker}")
 def history(ticker: str, range: str = "1D") -> dict:
-    """Closes for the chart. Intraday granularity for short ranges."""
+    """Closes for the chart. Intraday granularity for short ranges.
+
+    Cached for a minute per (ticker, range); serves the stale copy when the
+    upstream (Yahoo) errors or rate-limits.
+    """
     if range not in _RANGES:
         raise HTTPException(400, f"range must be one of {sorted(_RANGES)}")
+    ticker = ticker.strip().upper()
+    key = (ticker, range)
+    now = time.monotonic()
+    hit = _hist_cache.get(key)
+    if hit and now - hit[0] < _HIST_TTL:
+        return hit[1]
+
     period, interval = _RANGES[range]
     import yfinance as yf
 
-    df = yf.Ticker(ticker.strip().upper()).history(period=period, interval=interval)
+    try:
+        df = yf.Ticker(ticker).history(period=period, interval=interval)
+    except Exception:
+        if hit:
+            return hit[1]  # stale beats an error
+        raise HTTPException(503, "Market data rate-limited — try again shortly.")
     if df.empty:
-        raise HTTPException(404, f"No history for '{ticker.upper()}'.")
+        if hit:
+            return hit[1]
+        raise HTTPException(404, f"No history for '{ticker}'.")
     closes = df["Close"].dropna()
-    return {
-        "ticker": ticker.strip().upper(),
+    payload = {
+        "ticker": ticker,
         "range": range,
         "points": [
             {"t": int(ts.timestamp() * 1000), "close": float(v)}
             for ts, v in closes.items()
         ],
     }
+    _hist_cache[key] = (now, payload)
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -537,15 +569,19 @@ def journal_timeline(
 ) -> list[dict]:
     """Unified feed: journal entries + activity + trades, newest first.
 
-    Journals are per-account private: if the account has a token issued, the
-    matching Bearer token is required to read (or write) it.
+    Human accounts' journals are private (token required once one is issued).
+    AI accounts' journals are open to read — they exist for observability —
+    but writing to them still requires the agent's token.
     """
+    from ..db.models import AccountKind
+
     with get_session() as s:
         try:
             acct = service.get_account(s, account)
         except service.PortfolioError as exc:
             raise HTTPException(404, str(exc))
-        _require_account_auth(s, acct, authorization)
+        if acct.kind is not AccountKind.AI:
+            _require_account_auth(s, acct, authorization)
         return service.timeline(s, acct, limit=min(limit, 200))
 
 
@@ -620,10 +656,9 @@ def ai_status() -> dict:
 
 
 @app.get("/api/ai/trades")
-def ai_trades(limit: int = 20, authorization: str | None = Header(None)) -> list[dict]:
-    """The AI fund's recent trades, with rationale (token-gated like its journal)."""
+def ai_trades(limit: int = 20) -> list[dict]:
+    """The AI fund's recent trades, with rationale (open — observability)."""
     with get_session() as s:
-        _require_ai_auth(s, authorization)
         p = _ai_portfolio(s)
         trades = sorted(p.trades, key=lambda t: t.executed_at, reverse=True)[:limit]
         return [

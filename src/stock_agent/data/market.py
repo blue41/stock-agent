@@ -142,7 +142,12 @@ def get_quote(ticker: str) -> Quote:
 
     if price is None:
         # Fall back to the most recent close from history.
-        hist = t.history(period="5d")
+        try:
+            hist = t.history(period="5d")
+        except Exception as exc:  # yfinance raises raw errors (e.g. rate limits)
+            raise MarketDataError(
+                f"Market data unavailable for '{ticker}' ({exc.__class__.__name__})."
+            ) from exc
         if hist.empty:
             raise MarketDataError(f"No market data found for '{ticker}'.")
         price = float(hist["Close"].iloc[-1])
@@ -177,7 +182,12 @@ def get_history(ticker: str, start: date, end: date):
     # yfinance treats ``end`` as exclusive; nudge forward by one day.
     from datetime import timedelta
 
-    df = yf.Ticker(ticker).history(start=start, end=end + timedelta(days=1))
+    try:
+        df = yf.Ticker(ticker).history(start=start, end=end + timedelta(days=1))
+    except Exception as exc:  # rate limits etc. → typed error, not a 500
+        raise MarketDataError(
+            f"History unavailable for '{ticker}' ({exc.__class__.__name__})."
+        ) from exc
     if df.empty:
         raise MarketDataError(
             f"No historical data for '{ticker}' in {start}..{end}."
@@ -191,7 +201,10 @@ def close_price_on_or_before(ticker: str, day: date) -> float | None:
 
     yf = _yf()
     start = day - timedelta(days=7)
-    df = yf.Ticker(ticker).history(start=start, end=day + timedelta(days=1))
+    try:
+        df = yf.Ticker(ticker).history(start=start, end=day + timedelta(days=1))
+    except Exception:
+        return None
     if df.empty:
         return None
     return float(df["Close"].iloc[-1])
