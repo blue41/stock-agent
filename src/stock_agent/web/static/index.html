@@ -158,7 +158,7 @@
 
   <!-- performance -->
   <div class="card" id="perfCard" style="margin-top:10px">
-    <h2>Performance <span style="font-weight:400">· portfolio value &amp; gain over a window</span></h2>
+    <h2>Performance <span style="font-weight:400">· portfolio value &amp; gain over a window · click a ticker to chart it</span></h2>
     <div class="filters" style="margin-bottom:6px">
       <span class="seg" id="perfSeg" role="tablist" aria-label="Performance range">
         <button data-r="1M" class="on">1M</button><button data-r="3M">3M</button><button data-r="6M">6M</button><button data-r="YTD">YTD</button><button data-r="1Y">1Y</button><button data-r="All">All</button>
@@ -307,8 +307,7 @@ function renderDetail(d) {
   $("posEmpty").hidden = rows.length > 0;
   for (const p of rows) {
     const tr = document.createElement("tr");
-    tr.className = "pos" + (p.ticker === state.ticker ? " sel" : "");
-    tr.tabIndex = 0;
+    chartableRow(tr, p.ticker);
     const cells = [
       p.ticker, p.quantity.toLocaleString(), fmtMoney(p.avg_cost), fmtMoney(p.price),
       fmtMoney(p.market_value),
@@ -320,9 +319,6 @@ function renderDetail(d) {
       if (i === 5 && p.unrealized_pl != null) td.className = p.unrealized_pl >= 0 ? "up" : "down";
       tr.appendChild(td);
     });
-    const pick = () => { state.ticker = p.ticker; $("tickerInput").value = p.ticker; loadChart(); refreshDetail(); };
-    tr.addEventListener("click", pick);
-    tr.addEventListener("keydown", e => { if (e.key === "Enter") pick(); });
     body.appendChild(tr);
   }
 }
@@ -517,6 +513,7 @@ async function loadPerf() {
     $("perfEmpty").hidden = r.by_ticker.length > 0;
     for (const t of r.by_ticker) {
       const tr = document.createElement("tr");
+      chartableRow(tr, t.ticker);
       const cells = [
         t.ticker,
         t.start_value ? fmtMoney(t.start_value) : "—",   // — = not held at window start
@@ -689,6 +686,20 @@ function promptToken(account) {
 /* ---------------- journal / timeline ---------------- */
 const KIND_BADGE = { ai_round: "🤖 AI round", trade: "↔ Trade", activity: "⚙ Activity", note: "✎ Note" };
 
+/* Make any table row chart its ticker on click/Enter (shared affordance). */
+function chartableRow(tr, ticker) {
+  tr.className = "pos" + (ticker === state.ticker ? " sel" : "");
+  tr.tabIndex = 0;
+  const pick = () => {
+    state.ticker = ticker;
+    $("tickerInput").value = ticker;
+    loadChart(); refreshDetail();
+    $("chartCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+  tr.addEventListener("click", pick);
+  tr.addEventListener("keydown", e => { if (e.key === "Enter") pick(); });
+}
+
 function renderLockedJournal() {
   const list = $("jList");
   list.replaceChildren();
@@ -804,6 +815,7 @@ async function refreshAITrades() {
     $("aiEmpty").hidden = rows.length > 0;
     for (const t of rows) {
       const tr = document.createElement("tr");
+      chartableRow(tr, t.ticker);
       const cells = [
         new Date(t.executed_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
         t.side, t.ticker, t.quantity.toLocaleString(), fmtMoney(t.price), t.note || "—",
