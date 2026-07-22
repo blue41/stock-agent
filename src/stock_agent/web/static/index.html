@@ -176,6 +176,16 @@
     <div class="empty" id="perfEmpty" hidden>No holdings in this window — cash only.</div>
   </div>
 
+  <!-- positions -->
+  <div class="card" style="margin-top:10px">
+    <h2>Positions <span style="font-weight:400">· click a row to chart it</span></h2>
+    <table>
+      <thead><tr><th>Ticker</th><th>Qty</th><th>Avg cost</th><th>Price</th><th>Value</th><th>Unrealized P/L</th></tr></thead>
+      <tbody id="posBody"></tbody>
+    </table>
+    <div class="empty" id="posEmpty" hidden>No open positions — buy something above.</div>
+  </div>
+
   <!-- AI trader (hidden unless STOCK_AGENT_AI_PANEL=1 — external schedulers
        drive the AI; the AI account stays in the switcher regardless) -->
   <div class="card" id="aiCard" hidden style="margin-top:10px">
@@ -211,16 +221,6 @@
     </div>
     <div id="jList" style="display:flex;flex-direction:column;gap:10px"></div>
     <div class="empty" id="jEmpty" hidden>Nothing here yet.</div>
-  </div>
-
-  <!-- positions -->
-  <div class="card" style="margin-top:10px">
-    <h2>Positions <span style="font-weight:400">· click a row to chart it</span></h2>
-    <table>
-      <thead><tr><th>Ticker</th><th>Qty</th><th>Avg cost</th><th>Price</th><th>Value</th><th>Unrealized P/L</th></tr></thead>
-      <tbody id="posBody"></tbody>
-    </table>
-    <div class="empty" id="posEmpty" hidden>No open positions — buy something above.</div>
   </div>
 
 <script>
@@ -514,9 +514,12 @@ async function loadPerf() {
     for (const t of r.by_ticker) {
       const tr = document.createElement("tr");
       chartableRow(tr, t.ticker);
+      // A position opened *during* the window has no window-start market
+      // value (0) — show what it cost to buy instead of a bare $0.00.
+      const startDisplay = t.start_value || Math.max(t.net_invested, 0);
       const cells = [
         t.ticker,
-        fmtMoney(t.start_value),
+        fmtMoney(startDisplay),
         fmtMoney(t.end_value),
         fmtMoney(t.net_invested),
         `${fmtSigned(t.gain)}${t.gain_pct != null ? " (" + fmtPct(t.gain_pct) + ")" : ""}`,
