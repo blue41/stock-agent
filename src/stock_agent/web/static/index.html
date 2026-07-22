@@ -516,8 +516,8 @@ async function loadPerf() {
       chartableRow(tr, t.ticker);
       const cells = [
         t.ticker,
-        t.start_value ? fmtMoney(t.start_value) : "—",   // — = not held at window start
-        t.end_value ? fmtMoney(t.end_value) : "—",       // — = no longer held at window end
+        fmtMoney(t.start_value),
+        fmtMoney(t.end_value),
         fmtMoney(t.net_invested),
         `${fmtSigned(t.gain)}${t.gain_pct != null ? " (" + fmtPct(t.gain_pct) + ")" : ""}`,
       ];
