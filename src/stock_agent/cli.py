@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import typer
 from rich.console import Console
@@ -23,6 +23,8 @@ portfolio_app = typer.Typer(help="Manage simulated portfolios.", no_args_is_help
 app.add_typer(portfolio_app, name="portfolio")
 token_app = typer.Typer(help="API tokens for agents/accounts.", no_args_is_help=True)
 app.add_typer(token_app, name="token")
+account_app = typer.Typer(help="Manage accounts.", no_args_is_help=True)
+app.add_typer(account_app, name="account")
 journal_app = typer.Typer(help="Per-account journal & activity log.", no_args_is_help=True)
 app.add_typer(journal_app, name="journal")
 orders_app = typer.Typer(help="Queued orders (placed while the market was closed).", no_args_is_help=True)
@@ -90,6 +92,16 @@ def _resolve_account(s, name: str | None):
     return service.get_account(s, name) if name else service.get_ai_account(s)
 
 
+def _local(value: datetime | str) -> str:
+    """Render a stored (UTC) timestamp in the configured reporting timezone."""
+    from .config import load_config
+
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if dt.tzinfo is None:  # SQLite gives naive UTC back
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(load_config().tzinfo).strftime("%b %d %H:%M")
+
+
 @token_app.command("issue")
 def token_issue(
     account: str = typer.Argument(None, help="Account name (default: the AI account).")
@@ -147,7 +159,7 @@ def journal_list(
         return
     console.print(f"[bold]{name}[/bold] — timeline (newest first)\n")
     for it in items:
-        when = it["at"][:16].replace("T", " ")
+        when = _local(it["at"])
         kind = {"ai_round": "🤖", "trade": "↔", "activity": "⚙", "note": "✎"}.get(it["kind"], "·")
         console.print(f"[dim]{when}[/dim] {kind} [bold]{it['title'] or it['kind']}[/bold]")
         if it["body"]:
@@ -175,6 +187,47 @@ def journal_add(
     console.print(f"Noted in [bold]{name}[/bold]'s journal.")
 
 
+@account_app.command("list")
+def account_list():
+    """List accounts (★ marks the default)."""
+    init_engine()
+    with get_session() as s:
+        service.ensure_base_accounts(s)
+        for a in service.list_accounts(s):
+            star = "[bold]★[/bold]" if a.is_default else " "
+            kind = "🤖" if a.kind.value == "AI" else "  "
+            folios = ", ".join(p.name for p in service.list_portfolios(s, account=a)) or "—"
+            console.print(f" {star} {kind} [bold]{a.name}[/bold]  ({folios})")
+
+
+@account_app.command("rename")
+def account_rename(current: str, new_name: str):
+    """Rename an account (including the initial 'default' one)."""
+    init_engine()
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, current)
+            service.rename_account(s, acct, new_name)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+    console.print(f"Renamed '{current}' → [bold]{new_name}[/bold].")
+
+
+@account_app.command("set-default")
+def account_set_default(name: str):
+    """Choose which account the dashboard and CLI open with."""
+    init_engine()
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, name)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        service.set_default_account(s, acct)
+    console.print(f"[bold]{name}[/bold] is now the default account.")
+
+
 @orders_app.command("list")
 def orders_list():
     """Show all queued orders."""
@@ -187,7 +240,7 @@ def orders_list():
         for o in orders:
             console.print(
                 f"  #{o.id}  {o.side.value} {o.quantity:g} {o.ticker}  "
-                f"({o.portfolio.name}, queued {o.created_at:%b %d %H:%M})"
+                f"({o.portfolio.name}, queued {_local(o.created_at)})"
             )
 
 
@@ -413,11 +466,20 @@ def performance(
     portfolio: str,
     date_from: str = typer.Option(..., "--from", help="Window start (YYYY-MM-DD)."),
     date_to: str = typer.Option(None, "--to", help="Window end (YYYY-MM-DD, default: today)."),
+    tz: str = typer.Option(
+        None, "--tz", help="Timezone for day boundaries (default: STOCK_AGENT_TZ)."
+    ),
 ):
     """Gain/loss over a custom date window, overall and per ticker."""
+    from .config import load_config, resolve_tz
+
     init_engine()
+    zone = resolve_tz(tz) if tz else load_config().tzinfo
+    if tz and zone is None:
+        console.print(f"[red]Unknown timezone '{tz}'.[/red]")
+        raise typer.Exit(1)
     start = _parse_date(date_from)
-    end = _parse_date(date_to) if date_to else date.today()
+    end = _parse_date(date_to) if date_to else datetime.now(zone).date()
 
     with get_session() as s:
         try:
@@ -427,7 +489,7 @@ def performance(
             raise typer.Exit(1)
 
         with console.status("Reconstructing historical value…"):
-            report = perf.performance(p, start, end)
+            report = perf.performance(p, start, end, tz=zone)
 
         color = "green" if report.total_gain >= 0 else "red"
         console.print(

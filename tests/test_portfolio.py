@@ -188,6 +188,94 @@ def test_performance_window_uses_local_day(session, monkeypatch):
     assert not [t for t in report_utc.by_ticker if t.ticker == "MSFT"]
 
 
+def test_as_float_rejects_non_finite():
+    """Yahoo returns NaN prices when rate-limiting; NaN must read as missing."""
+    from stock_agent.data.market import _as_float
+
+    assert _as_float(12.5) == 12.5
+    assert _as_float("12.5") == 12.5
+    assert _as_float(None) is None
+    assert _as_float("abc") is None
+    assert _as_float(float("nan")) is None      # would poison downstream sums
+    assert _as_float(float("inf")) is None
+    assert _as_float(float("-inf")) is None
+
+
+def test_resolve_tz_and_config_tzinfo(monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from stock_agent.config import load_config, resolve_tz
+
+    assert resolve_tz("America/Toronto") == ZoneInfo("America/Toronto")
+    assert resolve_tz("") is None
+    assert resolve_tz(None) is None
+    assert resolve_tz("Not/AZone") is None          # unknown → caller's default
+
+    monkeypatch.setenv("STOCK_AGENT_TZ", "Asia/Tokyo")
+    assert load_config().tzinfo == ZoneInfo("Asia/Tokyo")
+    monkeypatch.setenv("STOCK_AGENT_TZ", "Bogus/Zone")
+    assert load_config().tzinfo is not None          # falls back to system local
+    monkeypatch.delenv("STOCK_AGENT_TZ")
+    assert load_config().timezone is None
+
+
+def test_configured_tz_drives_performance_window(session, monkeypatch):
+    """STOCK_AGENT_TZ decides which calendar day a trade falls in."""
+    from datetime import date
+
+    from stock_agent.portfolio import performance as perf
+
+    p = service.create_portfolio(session, "tzcfg", 10_000)
+    # 22:30 UTC on Jul 14 == 18:30 in Toronto (same day), 07:30 Jul 15 in Tokyo
+    service.execute_trade(
+        session, p, "AAPL", TradeSide.BUY, 1, price=100.0,
+        executed_at=datetime(2026, 7, 14, 22, 30, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(perf, "close_price_on_or_before", lambda t, d: 100.0)
+
+    monkeypatch.setenv("STOCK_AGENT_TZ", "America/Toronto")
+    windowed = perf.performance(p, date(2026, 7, 1), date(2026, 7, 14))
+    assert [t.ticker for t in windowed.by_ticker] == ["AAPL"]   # inside the window
+
+    monkeypatch.setenv("STOCK_AGENT_TZ", "Asia/Tokyo")
+    windowed = perf.performance(p, date(2026, 7, 1), date(2026, 7, 14))
+    assert windowed.by_ticker == []                            # next day in Tokyo
+
+
+def test_default_account_and_rename(session):
+    a = service.create_account(session, "alpha")
+    b = service.create_account(session, "beta")
+
+    service.set_default_account(session, a)
+    assert service.get_default_account(session).name == "alpha"
+
+    service.set_default_account(session, b)                    # exclusive
+    assert service.get_default_account(session).name == "beta"
+    assert a.is_default is False
+
+    service.rename_account(session, b, "Ian")
+    assert service.get_account(session, "Ian").is_default is True
+    assert service.get_default_account(session).name == "Ian"
+    with pytest.raises(service.PortfolioError):                # name collision
+        service.rename_account(session, a, "Ian")
+    with pytest.raises(service.PortfolioError):                # empty name
+        service.rename_account(session, a, "  ")
+
+
+def test_bootstrap_is_idempotent_after_renaming_default(session):
+    """Renaming 'default' must not make the bootstrap recreate it."""
+    service.ensure_base_accounts(session)
+    human = service.get_account(session, service.DEFAULT_ACCOUNT)
+    assert human.is_default is True
+
+    service.rename_account(session, human, "Ian")
+    service.ensure_base_accounts(session)                      # second start
+
+    names = sorted(a.name for a in service.list_accounts(session))
+    assert names == ["AI Trader", "Ian"]                       # no new 'default'
+    assert service.get_default_account(session).name == "Ian"
+
+
 def test_interval_parsing():
     from stock_agent.config import _parse_interval
 

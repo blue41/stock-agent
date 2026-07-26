@@ -59,12 +59,16 @@ class PerformanceReport:
 
 
 def _end_of_day(d: date, tz: _tzinfo | None = None) -> datetime:
-    """End of the given calendar day in the *local* timezone (or ``tz``).
+    """End of the given calendar day in the reporting timezone (or ``tz``).
 
     Windows are what a user means by a date: an evening trade in their timezone
-    still belongs to that day even if it lands past midnight UTC.
+    still belongs to that day even if it lands past midnight UTC. Defaults to
+    STOCK_AGENT_TZ, falling back to the machine's local zone.
     """
-    tz = tz or datetime.now().astimezone().tzinfo
+    if tz is None:
+        from ..config import load_config
+
+        tz = load_config().tzinfo
     return datetime.combine(d, time.max, tzinfo=tz)
 
 

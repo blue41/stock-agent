@@ -29,6 +29,10 @@ def _migrate(engine) -> None:
         cols = {r[1] for r in conn.execute(text("PRAGMA table_info(accounts)"))}
         if cols and "api_token_hash" not in cols:
             conn.execute(text("ALTER TABLE accounts ADD COLUMN api_token_hash VARCHAR(64)"))
+        if cols and "is_default" not in cols:
+            conn.execute(
+                text("ALTER TABLE accounts ADD COLUMN is_default BOOLEAN DEFAULT 0 NOT NULL")
+            )
 
 
 def init_engine(config: Config | None = None):
