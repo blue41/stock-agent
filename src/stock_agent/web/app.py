@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -163,6 +164,10 @@ class CreateAccount(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class RenameAccount(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
 class CreatePortfolio(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     cash: float = Field(default=100_000.0, ge=0)
@@ -202,10 +207,37 @@ def list_accounts() -> list[dict]:
             {
                 "name": a.name,
                 "kind": a.kind.value,
+                "is_default": bool(a.is_default),
                 "portfolios": [p.name for p in service.list_portfolios(s, account=a)],
             }
             for a in service.list_accounts(s)
         ]
+
+
+@app.post("/api/accounts/{name}/rename")
+def rename_account(name: str, body: RenameAccount) -> dict:
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, name)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+        try:
+            service.rename_account(s, acct, body.name)
+        except service.PortfolioError as exc:
+            raise HTTPException(400, str(exc))
+        return {"name": acct.name}
+
+
+@app.post("/api/accounts/{name}/default")
+def set_default_account(name: str) -> dict:
+    """Make this the account the dashboard opens with."""
+    with get_session() as s:
+        try:
+            acct = service.get_account(s, name)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+        service.set_default_account(s, acct)
+        return {"name": acct.name, "is_default": True}
 
 
 @app.post("/api/accounts")
@@ -261,6 +293,8 @@ def portfolio_detail(name: str) -> dict:
                 price = cached_quote(pos.ticker).price
             except MarketDataError:
                 price = None
+            if price is not None and not math.isfinite(price):
+                price = None  # belt-and-braces: never let NaN into the totals
             mkt = pos.quantity * price if price is not None else None
             if mkt is not None:
                 holdings += mkt
@@ -368,9 +402,23 @@ def cancel_order(order_id: int) -> dict:
 
 @app.get("/api/market")
 def market_status() -> dict:
-    from ..data.market import is_us_market_open
+    from ..data.market import MARKET_TZ, is_us_market_open
 
-    return {"open": is_us_market_open()}
+    return {"open": is_us_market_open(), "market_timezone": str(MARKET_TZ)}
+
+
+@app.get("/api/settings")
+def settings() -> dict:
+    """Server-side display settings the dashboard should adopt."""
+    from ..config import load_config
+    from ..data.market import MARKET_TZ
+
+    cfg = load_config()
+    return {
+        # None → the browser picks its own local zone
+        "timezone": cfg.timezone,
+        "market_timezone": str(MARKET_TZ),
+    }
 
 
 @app.get("/api/quote/{ticker}")
@@ -454,9 +502,13 @@ def performance_api(
     portfolio: str,
     date_from: str | None = None,
     date_to: str | None = None,
+    tz: str | None = None,
 ) -> dict:
+    """Windowed gain/loss. ``tz`` (IANA name) sets the day boundaries; it
+    defaults to the server's configured reporting zone."""
     from datetime import date as _date
 
+    from ..config import load_config, resolve_tz
     from ..portfolio import performance as perf
 
     def parse(v: str) -> _date:
@@ -465,13 +517,20 @@ def performance_api(
         except ValueError:
             raise HTTPException(400, f"Invalid date '{v}'; use YYYY-MM-DD.")
 
+    if tz:
+        zone = resolve_tz(tz)
+        if zone is None:
+            raise HTTPException(400, f"Unknown timezone '{tz}'.")
+    else:
+        zone = load_config().tzinfo
+
     with get_session() as s:
         try:
             p = service.get_portfolio(s, portfolio)
         except service.PortfolioError as exc:
             raise HTTPException(404, str(exc))
 
-        end = parse(date_to) if date_to else _date.today()
+        end = parse(date_to) if date_to else datetime.now(zone).date()
         if date_from:
             start = parse(date_from)
         else:  # "All": since the portfolio existed (or its earliest trade)
@@ -482,8 +541,8 @@ def performance_api(
         if (end - start).days > 1100:
             raise HTTPException(400, "Window too large (max ~3 years).")
 
-        report = perf.performance(p, start, end)
-        series = perf.value_series(p, start, end)
+        report = perf.performance(p, start, end, tz=zone)
+        series = perf.value_series(p, start, end, tz=zone)
         return {
             "portfolio": report.portfolio,
             "start": report.start.isoformat(),

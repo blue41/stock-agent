@@ -109,6 +109,8 @@
   <!-- filter row: account + portfolio + ticker + range -->
   <div class="filters">
     <select id="accountSel" aria-label="Account"></select>
+    <button id="setDefaultAccount" title="Open the dashboard with this account">★</button>
+    <button id="renameAccount" title="Rename this account">✎</button>
     <button id="newAccount" title="Create an account">+ Account</button>
     <select id="portfolioSel" aria-label="Portfolio"></select>
     <button id="newPortfolio" title="Create a portfolio">+ New</button>
@@ -117,6 +119,7 @@
     <span class="seg" id="rangeSeg" role="tablist" aria-label="Date range">
       <button data-r="1D" class="on">1D</button><button data-r="5D">5D</button><button data-r="1M">1M</button><button data-r="6M">6M</button><button data-r="1Y">1Y</button>
     </span>
+    <select id="tzSel" aria-label="Display timezone" title="Timezone for all dates, times, and performance windows" style="margin-left:auto"></select>
   </div>
 
   <!-- stat tiles -->
@@ -240,6 +243,71 @@ const fmtSigned = x => x == null ? "—" : (x >= 0 ? "+" : "−") + fmtMoney(Mat
 const state = { accounts: [], account: null, portfolio: null, ticker: "AAPL", range: "1D", points: [], detail: null };
 const isAIAccount = () => { const a = state.accounts.find(a => a.name === state.account); return a && a.kind === "AI"; };
 
+/* ---------------- timezone (all dates & performance windows) --------------- */
+const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+// Selected IANA zone. Everything below renders in it, and it's sent to
+// /api/performance so window day-boundaries match what's displayed.
+let tz = localStorage.getItem("tz") || null;   // null = follow the browser
+const activeTz = () => tz || browserTz;
+const dtOpts = o => ({ ...o, timeZone: activeTz() });
+const fmtDateTime = (v, o) => new Date(v).toLocaleString(undefined, dtOpts(o));
+const fmtDateOnly = (v, o) => new Date(v).toLocaleDateString(undefined, dtOpts(o));
+const fmtTimeOnly = (v, o) => new Date(v).toLocaleTimeString(undefined, dtOpts(o));
+const tzAbbr = () => {
+  const parts = new Intl.DateTimeFormat(undefined, dtOpts({ timeZoneName: "short" }))
+    .formatToParts(new Date());
+  return (parts.find(p => p.type === "timeZoneName") || {}).value || activeTz();
+};
+
+// Financial centres first, then every zone the browser knows.
+const COMMON_TZ = [
+  "America/New_York", "America/Toronto", "America/Chicago", "America/Denver",
+  "America/Los_Angeles", "UTC", "Europe/London", "Europe/Frankfurt",
+  "Europe/Zurich", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Singapore",
+  "Asia/Shanghai", "Asia/Kolkata", "Australia/Sydney",
+];
+
+function buildTzSelect() {
+  const sel = $("tzSel");
+  sel.replaceChildren();
+  const opt = (value, label, group) => {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = label;                       // textContent: zone names are data
+    (group || sel).appendChild(o);
+    return o;
+  };
+  opt("", `🌐 Auto · ${browserTz}`);
+  const g1 = document.createElement("optgroup");
+  g1.label = "Common";
+  for (const z of COMMON_TZ) opt(z, z.replace("_", " "), g1);
+  sel.appendChild(g1);
+  let all = [];
+  try { all = Intl.supportedValuesOf("timeZone"); } catch { /* older browser */ }
+  if (all.length) {
+    const g2 = document.createElement("optgroup");
+    g2.label = "All timezones";
+    for (const z of all) opt(z, z.replace(/_/g, " "), g2);
+    sel.appendChild(g2);
+  } else if (tz && !COMMON_TZ.includes(tz)) {
+    opt(tz, tz.replace(/_/g, " "));              // keep a server-set zone selectable
+  }
+  sel.value = tz || "";
+}
+
+/* Re-render everything that shows a date or a windowed number. */
+function applyTz() {
+  localStorage.setItem("tz", tz || "");
+  $("tzSel").value = tz || "";
+  drawChart();
+  renderDetail(state.detail);
+  loadPerf();
+  refreshJournal();
+  refreshOrders();
+  refreshAITrades();
+  refreshAIStatus();
+}
+
 async function api(path, opts) {
   const r = await fetch(path, opts);
   if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || r.statusText); }
@@ -254,13 +322,28 @@ async function loadAccounts(selectName) {
   for (const a of state.accounts) {
     const o = document.createElement("option");
     o.value = a.name;                            // textContent: names are untrusted
-    o.textContent = a.kind === "AI" ? `🤖 ${a.name}` : a.name;
+    const badge = a.kind === "AI" ? "🤖 " : "";
+    o.textContent = `${badge}${a.name}${a.is_default ? " ★" : ""}`;
     sel.appendChild(o);
   }
-  if (!state.accounts.length) { state.account = null; return; }
+  if (!state.accounts.length) { state.account = null; updateDefaultStar(); return; }
+  // Priority: explicit pick → the account flagged default → first account.
+  const dflt = (state.accounts.find(a => a.is_default) || state.accounts[0]).name;
   state.account = selectName && state.accounts.some(a => a.name === selectName)
-    ? selectName : state.accounts[0].name;
+    ? selectName : dflt;
   sel.value = state.account;
+  updateDefaultStar();
+}
+
+function updateDefaultStar() {
+  const a = state.accounts.find(a => a.name === state.account);
+  const btn = $("setDefaultAccount");
+  const isDflt = !!(a && a.is_default);
+  btn.style.color = isDflt ? "var(--series-1)" : "var(--muted)";
+  btn.title = isDflt
+    ? `'${state.account}' is the default account`
+    : "Open the dashboard with this account";
+  btn.disabled = isDflt;
 }
 
 async function loadPortfolios(selectName) {
@@ -369,8 +452,8 @@ function drawChart() {
   const fmtT = t => {
     const d = new Date(t);
     return state.range === "1D" || state.range === "5D"
-      ? d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
-      : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: state.range === "1Y" ? "2-digit" : undefined });
+      ? fmtDateTime(d, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+      : fmtDateOnly(d, { month: "short", day: "numeric", year: state.range === "1Y" ? "2-digit" : undefined });
   };
   renderLineChart($("chart"), $("tooltip"), state.points, fmtT);
 }
@@ -472,17 +555,32 @@ function renderLineChart(svg, tip, pts, fmtT) {
 
 /* ---------------- performance ---------------- */
 let perfRange = "1M", lastPerfPts = null;
-const fmtPerfDate = t => new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "2-digit" });
+// The value series is a series of *calendar days*, not instants: pin it to UTC
+// noon and render in UTC so a date never shifts with the display timezone.
+const fmtPerfDate = t => new Date(t).toLocaleDateString(undefined, {
+  month: "short", day: "numeric", year: "2-digit", timeZone: "UTC",
+});
+
+/* Today's calendar date in the selected timezone. */
+function zonedToday() {
+  const parts = new Intl.DateTimeFormat("en-CA", dtOpts({
+    year: "numeric", month: "2-digit", day: "2-digit",
+  })).formatToParts(new Date());
+  const get = t => +parts.find(p => p.type === t).value;
+  return { y: get("year"), m: get("month"), d: get("day") };
+}
 
 function perfFrom(key) {
-  const now = new Date(), d = new Date(now);
-  if (key === "1M") d.setMonth(d.getMonth() - 1);
-  else if (key === "3M") d.setMonth(d.getMonth() - 3);
-  else if (key === "6M") d.setMonth(d.getMonth() - 6);
-  else if (key === "YTD") return `${now.getFullYear()}-01-01`;
-  else if (key === "1Y") d.setFullYear(d.getFullYear() - 1);
-  else return null;                             // "All" → server picks inception
-  return d.toISOString().slice(0, 10);
+  const { y, m, d } = zonedToday();
+  if (key === "YTD") return `${y}-01-01`;
+  if (key === "All") return null;               // server picks inception
+  // Calendar math in UTC so DST shifts can't move the day.
+  const anchor = new Date(Date.UTC(y, m - 1, d));
+  if (key === "1M") anchor.setUTCMonth(anchor.getUTCMonth() - 1);
+  else if (key === "3M") anchor.setUTCMonth(anchor.getUTCMonth() - 3);
+  else if (key === "6M") anchor.setUTCMonth(anchor.getUTCMonth() - 6);
+  else if (key === "1Y") anchor.setUTCFullYear(anchor.getUTCFullYear() - 1);
+  return anchor.toISOString().slice(0, 10);
 }
 
 async function loadPerf() {
@@ -496,7 +594,7 @@ async function loadPerf() {
   const card = $("perfCard");
   card.classList.add("loading");                 // hold previous frame, dimmed
   try {
-    const qs = new URLSearchParams({ portfolio: state.portfolio });
+    const qs = new URLSearchParams({ portfolio: state.portfolio, tz: activeTz() });
     const from = perfFrom(perfRange);
     if (from) qs.set("date_from", from);
     const r = await api("/api/performance?" + qs);
@@ -511,8 +609,8 @@ async function loadPerf() {
     rest.textContent = `${r.start} → ${r.end} · ${fmtMoney(r.start_value)} → ${fmtMoney(r.end_value)}`;
     stat.append(g, rest);
 
-    // parse date-only strings as local noon so day labels don't shift a day
-    lastPerfPts = r.series.map(p => ({ t: new Date(p.date + "T12:00:00").getTime(), close: p.value }));
+    // UTC noon: pairs with fmtPerfDate's UTC rendering so calendar days are stable
+    lastPerfPts = r.series.map(p => ({ t: Date.parse(p.date + "T12:00:00Z"), close: p.value }));
     renderLineChart($("perfChart"), $("perfTooltip"), lastPerfPts, fmtPerfDate);
 
     const body = $("perfBody");
@@ -642,7 +740,7 @@ async function refreshOrders() {
       txt.className = o.side === "BUY" ? "up" : "down";
       const when = document.createElement("span");
       when.style.cssText = "color:var(--muted)";
-      when.textContent = new Date(o.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      when.textContent = fmtDateTime(o.created_at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
       const x = document.createElement("button");
       x.textContent = "✕";
       x.title = "Cancel order";
@@ -750,7 +848,7 @@ async function refreshJournal() {
       box.style.cssText = "border-top:1px solid var(--grid);padding-top:8px";
       const head = document.createElement("div");
       head.style.cssText = "font-size:12px;color:var(--muted)";
-      const when = new Date(it.at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      const when = fmtDateTime(it.at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
       head.textContent = `${when} · ${KIND_BADGE[it.kind] || it.kind}`;
       const title = document.createElement("div");
       title.style.cssText = "font-weight:600;font-size:13px;margin:2px 0";
@@ -803,10 +901,10 @@ async function refreshAIStatus() {
     if (!aiPanelEnabled) return;      // panel hidden → nothing else to render
     const el = $("aiAuto");
     if (s.auto) {
-      const next = s.next_run_at ? new Date(s.next_run_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "…";
+      const next = s.next_run_at ? fmtTimeOnly(s.next_run_at, { hour: "numeric", minute: "2-digit" }) : "…";
       let line = `Auto-trading on — every ${s.interval_min[0]}–${s.interval_min[1]} min` +
                  (s.market_hours_only ? " (market hours)" : "") + ` · next round ~${next}`;
-      if (s.last_run_at) line += ` · last: ${new Date(s.last_run_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+      if (s.last_run_at) line += ` · last: ${fmtTimeOnly(s.last_run_at, { hour: "numeric", minute: "2-digit" })}`;
       el.textContent = line;
       if (s.last_summary && !$("aiSummary").textContent) $("aiSummary").textContent = s.last_summary;
     } else {
@@ -835,7 +933,7 @@ async function refreshAITrades() {
       const tr = document.createElement("tr");
       chartableRow(tr, t.ticker);
       const cells = [
-        new Date(t.executed_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+        fmtDateTime(t.executed_at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
         t.side, t.ticker, t.quantity.toLocaleString(), fmtMoney(t.price), t.note || "—",
       ];
       cells.forEach((c, i) => {
@@ -882,7 +980,28 @@ $("aiRunBtn").addEventListener("click", async () => {
 /* ---------------- wiring ---------------- */
 $("accountSel").addEventListener("change", async e => {
   state.account = e.target.value;
+  updateDefaultStar();
   await loadPortfolios(); refreshDetail(); refreshJournal(); loadPerf(); refreshOrders(); refreshMarket();
+});
+$("setDefaultAccount").addEventListener("click", async () => {
+  if (!state.account) return;
+  try {
+    await api(`/api/accounts/${encodeURIComponent(state.account)}/default`, { method: "POST" });
+    await loadAccounts(state.account); refreshJournal();
+  } catch (e) { alert(e.message); }
+});
+$("renameAccount").addEventListener("click", async () => {
+  if (!state.account) return;
+  const name = prompt("Rename account:", state.account);
+  if (!name || name === state.account) return;
+  try {
+    await api(`/api/accounts/${encodeURIComponent(state.account)}/rename`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    await loadAccounts(name.trim());
+    await loadPortfolios(); refreshDetail(); refreshJournal(); loadPerf();
+  } catch (e) { alert(e.message); }
 });
 $("newAccount").addEventListener("click", async () => {
   const name = prompt("Account name:");
@@ -913,6 +1032,7 @@ $("rangeSeg").addEventListener("click", e => {
 });
 $("buyBtn").addEventListener("click", () => doTrade("BUY"));
 $("sellBtn").addEventListener("click", () => doTrade("SELL"));
+$("tzSel").addEventListener("change", e => { tz = e.target.value || null; applyTz(); });
 window.addEventListener("resize", () => {
   drawChart();
   if (lastPerfPts) renderLineChart($("perfChart"), $("perfTooltip"), lastPerfPts, fmtPerfDate);
@@ -920,6 +1040,13 @@ window.addEventListener("resize", () => {
 
 (async function init() {
   $("tickerInput").value = state.ticker;
+  // Server-configured timezone (STOCK_AGENT_TZ) seeds the picker on first
+  // visit; an explicit choice in this browser wins thereafter.
+  try {
+    const s = await api("/api/settings");
+    if (tz === null && localStorage.getItem("tz") === null && s.timezone) tz = s.timezone;
+  } catch { /* defaults are fine */ }
+  buildTzSelect();
   await loadAccounts();
   await loadPortfolios();
   wsConnect();                          // push-based live prices (tier 2/3)

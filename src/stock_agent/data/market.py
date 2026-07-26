@@ -10,17 +10,21 @@ and tested without a network dependency installed.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-_ET = ZoneInfo("America/New_York")
+# US market hours are always US Eastern, independent of the user's display
+# timezone (STOCK_AGENT_TZ).
+MARKET_TZ = ZoneInfo("America/New_York")
+_ET = MARKET_TZ  # backwards-compatible alias
 
 
 def is_us_market_open(now: datetime | None = None) -> bool:
     """Mon-Fri 9:30-16:00 ET. (Does not account for exchange holidays.)"""
-    now = (now or datetime.now(_ET)).astimezone(_ET)
+    now = (now or datetime.now(MARKET_TZ)).astimezone(MARKET_TZ)
     return now.weekday() < 5 and dtime(9, 30) <= now.time() < dtime(16, 0)
 
 
@@ -148,12 +152,15 @@ def get_quote(ticker: str) -> Quote:
             raise MarketDataError(
                 f"Market data unavailable for '{ticker}' ({exc.__class__.__name__})."
             ) from exc
-        if hist.empty:
+        closes = hist["Close"].dropna() if not hist.empty else hist
+        if closes.empty:
             raise MarketDataError(f"No market data found for '{ticker}'.")
-        price = float(hist["Close"].iloc[-1])
-        if len(hist) >= 2:
-            prev_close = float(hist["Close"].iloc[-2])
-        as_of = hist.index[-1].to_pydatetime()
+        price = _as_float(closes.iloc[-1])
+        if price is None:
+            raise MarketDataError(f"No usable price for '{ticker}'.")
+        if len(closes) >= 2:
+            prev_close = _as_float(closes.iloc[-2])
+        as_of = closes.index[-1].to_pydatetime()
 
     try:
         info = t.get_info()
@@ -207,7 +214,8 @@ def close_price_on_or_before(ticker: str, day: date) -> float | None:
         return None
     if df.empty:
         return None
-    return float(df["Close"].iloc[-1])
+    closes = df["Close"].dropna()
+    return _as_float(closes.iloc[-1]) if not closes.empty else None
 
 
 _FUNDAMENTAL_KEYS = (
@@ -232,9 +240,16 @@ def get_fundamentals(ticker: str) -> dict:
 
 
 def _as_float(value) -> float | None:
+    """Coerce to float, treating None and non-finite values as missing.
+
+    Yahoo hands back NaN prices when it rate-limits us; NaN is not None, so
+    letting it through silently poisons every downstream sum (portfolio value,
+    P/L, performance) into NaN — which serializes as null and shows up as "—".
+    """
     try:
         if value is None:
             return None
-        return float(value)
+        f = float(value)
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None

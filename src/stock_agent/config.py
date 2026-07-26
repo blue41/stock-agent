@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:  # optional; the app works without python-dotenv installed
     from dotenv import load_dotenv
@@ -31,6 +33,10 @@ class Config:
     # via /api/ai/run or `stock-agent ai-run`; the AI account itself stays
     # visible in the account switcher regardless.
     show_ai_panel: bool
+    # IANA timezone for reporting/display (e.g. "America/Toronto"). None =
+    # follow the machine's local zone. Does NOT affect market hours, which are
+    # always US Eastern.
+    timezone: str | None
 
     @property
     def db_url(self) -> str:
@@ -39,6 +45,21 @@ class Config:
     @property
     def ai_enabled(self) -> bool:
         return bool(self.anthropic_api_key)
+
+    @property
+    def tzinfo(self) -> tzinfo:
+        """The configured reporting timezone, or the system local zone."""
+        return resolve_tz(self.timezone) or datetime.now().astimezone().tzinfo
+
+
+def resolve_tz(name: str | None) -> tzinfo | None:
+    """IANA name → tzinfo. None/blank/unknown → None (caller picks a default)."""
+    if not name or not name.strip():
+        return None
+    try:
+        return ZoneInfo(name.strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
 
 
 def _parse_interval(raw: str) -> tuple[int, int] | None:
@@ -66,4 +87,5 @@ def load_config() -> Config:
         ai_market_hours_only=os.getenv("STOCK_AGENT_AI_MARKET_HOURS_ONLY", "1")
         not in ("0", "false", "no"),
         show_ai_panel=os.getenv("STOCK_AGENT_AI_PANEL", "0") in ("1", "true", "yes"),
+        timezone=os.getenv("STOCK_AGENT_TZ") or None,
     )

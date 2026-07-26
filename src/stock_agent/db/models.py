@@ -10,7 +10,7 @@ from __future__ import annotations
 import enum
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, Enum, Float, ForeignKey, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Enum, Float, ForeignKey, String, Text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -42,6 +42,8 @@ class Account(Base):
     kind: Mapped[AccountKind] = mapped_column(Enum(AccountKind), default=AccountKind.HUMAN)
     # SHA-256 of the account's API token (None = no token issued; endpoint open).
     api_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The account the dashboard/CLI open with. Exactly one account holds this.
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     portfolios: Mapped[list["Portfolio"]] = relationship(back_populates="account")

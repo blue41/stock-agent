@@ -136,6 +136,39 @@ def list_accounts(session: Session) -> list[Account]:
     return list(session.scalars(select(Account).order_by(Account.created_at)))
 
 
+def rename_account(session: Session, account: Account, new_name: str) -> Account:
+    """Rename an account (the 'default' account is renamable like any other)."""
+    new_name = new_name.strip()
+    if not new_name:
+        raise PortfolioError("Account name must not be empty.")
+    if new_name == account.name:
+        return account
+    if session.scalar(select(Account).where(Account.name == new_name)):
+        raise PortfolioError(f"An account named '{new_name}' already exists.")
+    old = account.name
+    account.name = new_name
+    session.flush()
+    _log(session, account, f"Account renamed from '{old}' to '{new_name}'.", "Account renamed")
+    return account
+
+
+def set_default_account(session: Session, account: Account) -> Account:
+    """Make ``account`` the one the dashboard/CLI open with (exclusive)."""
+    for other in session.scalars(select(Account).where(Account.is_default.is_(True))):
+        other.is_default = False
+    account.is_default = True
+    session.flush()
+    _log(session, account, f"'{account.name}' set as the default account.", "Default account")
+    return account
+
+
+def get_default_account(session: Session) -> Account | None:
+    """The flagged default account, else the oldest account, else None."""
+    return session.scalar(
+        select(Account).where(Account.is_default.is_(True))
+    ) or session.scalar(select(Account).order_by(Account.created_at))
+
+
 def get_ai_account(session: Session) -> Account:
     """The AI trader's account, identified by kind — the name is just a label."""
     account = session.scalar(
@@ -182,16 +215,26 @@ def authenticate_token(session: Session, token: str | None) -> Account | None:
 
 
 def ensure_base_accounts(session: Session) -> None:
-    """Create the default human account and the AI trader account; adopt any
-    pre-account portfolios into the default account."""
-    default = session.scalar(select(Account).where(Account.name == DEFAULT_ACCOUNT))
-    if not default:
-        default = create_account(session, DEFAULT_ACCOUNT, AccountKind.HUMAN)
-    if not session.scalar(select(Account).where(Account.name == AI_ACCOUNT)):
+    """Ensure a human account and the AI trader account exist; adopt any
+    pre-account portfolios; guarantee exactly one default account.
+
+    Accounts are matched by *kind*, not name, so renaming them (e.g. 'default'
+    → 'Ian') doesn't cause duplicates to be recreated on the next start.
+    """
+    human = session.scalar(
+        select(Account)
+        .where(Account.kind == AccountKind.HUMAN)
+        .order_by(Account.created_at)
+    )
+    if not human:
+        human = create_account(session, DEFAULT_ACCOUNT, AccountKind.HUMAN)
+    if not session.scalar(select(Account).where(Account.kind == AccountKind.AI)):
         ai = create_account(session, AI_ACCOUNT, AccountKind.AI)
         create_portfolio(session, "AI Fund", 100_000.0, account=ai)
     for p in session.scalars(select(Portfolio).where(Portfolio.account_id.is_(None))):
-        p.account_id = default.id
+        p.account_id = human.id
+    if not session.scalar(select(Account).where(Account.is_default.is_(True))):
+        human.is_default = True
     session.flush()
 
 
