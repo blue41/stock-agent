@@ -47,6 +47,15 @@ _quote_cache: dict[str, tuple[float, Quote]] = {}
 _cache_lock = Lock()
 
 
+def _live_price(ticker: str) -> float | None:
+    """Latest price, or None when market data is unavailable."""
+    try:
+        price = cached_quote(ticker).price
+    except MarketDataError:
+        return None
+    return price if price is not None and math.isfinite(price) else None
+
+
 def cached_quote(ticker: str) -> Quote:
     ticker = ticker.strip().upper()
     now = time.monotonic()
@@ -289,12 +298,7 @@ def portfolio_detail(name: str) -> dict:
         rows = []
         holdings = 0.0
         for pos in service.positions(p):
-            try:
-                price = cached_quote(pos.ticker).price
-            except MarketDataError:
-                price = None
-            if price is not None and not math.isfinite(price):
-                price = None  # belt-and-braces: never let NaN into the totals
+            price = _live_price(pos.ticker)   # never NaN — see _as_float
             mkt = pos.quantity * price if price is not None else None
             if mkt is not None:
                 holdings += mkt
@@ -559,6 +563,9 @@ def performance_api(
                     "net_invested": t.net_invested,
                     "gain": t.gain,
                     "gain_pct": t.gain_pct,
+                    # Live price — also covers tickers sold out of the window,
+                    # which aren't in the positions feed.
+                    "price": _live_price(t.ticker),
                 }
                 for t in report.by_ticker
                 if t.start_value or t.end_value or t.net_invested

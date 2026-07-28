@@ -181,7 +181,7 @@
         <div id="perfTooltip"></div>
       </div>
       <table style="margin-top:8px">
-        <thead><tr><th>Ticker</th><th>Start</th><th>End</th><th>Net invested</th><th>Gain</th></tr></thead>
+        <thead><tr><th>Ticker</th><th>Price</th><th>Start</th><th>End</th><th>Net invested</th><th>Gain</th></tr></thead>
         <tbody id="perfBody"></tbody>
       </table>
       <div class="empty" id="perfEmpty" hidden>No holdings in this window — cash only.</div>
@@ -555,6 +555,9 @@ function renderLineChart(svg, tip, pts, fmtT) {
 
 /* ---------------- performance ---------------- */
 let perfRange = "1M", lastPerfPts = null;
+// ticker → the Price <td> in the performance table, so WS ticks can update it
+// in place without re-fetching the whole window.
+const perfPriceCells = new Map();
 // The value series is a series of *calendar days*, not instants: pin it to UTC
 // noon and render in UTC so a date never shifts with the display timezone.
 const fmtPerfDate = t => new Date(t).toLocaleDateString(undefined, {
@@ -612,9 +615,11 @@ async function loadPerf() {
     // UTC noon: pairs with fmtPerfDate's UTC rendering so calendar days are stable
     lastPerfPts = r.series.map(p => ({ t: Date.parse(p.date + "T12:00:00Z"), close: p.value }));
     renderLineChart($("perfChart"), $("perfTooltip"), lastPerfPts, fmtPerfDate);
+    setTimeout(wsSubscribe, 0);          // stream the window's tickers too
 
     const body = $("perfBody");
     body.replaceChildren();
+    perfPriceCells.clear();
     $("perfEmpty").hidden = r.by_ticker.length > 0;
     for (const t of r.by_ticker) {
       const tr = document.createElement("tr");
@@ -624,6 +629,7 @@ async function loadPerf() {
       const startDisplay = t.start_value || Math.max(t.net_invested, 0);
       const cells = [
         t.ticker,
+        fmtMoney(t.price),
         fmtMoney(startDisplay),
         fmtMoney(t.end_value),
         fmtMoney(t.net_invested),
@@ -632,7 +638,8 @@ async function loadPerf() {
       cells.forEach((c, i) => {
         const td = document.createElement("td");
         td.textContent = c;
-        if (i === 4) td.className = t.gain >= 0 ? "up" : "down";
+        if (i === 1) perfPriceCells.set(t.ticker, td);   // live-updated on ticks
+        if (i === 5) td.className = t.gain >= 0 ? "up" : "down";
         tr.appendChild(td);
       });
       body.appendChild(tr);
@@ -666,6 +673,7 @@ function wsSubscribe() {
   if (!ws || ws.readyState !== 1) return;
   const tickers = new Set([state.ticker]);
   for (const p of (state.detail?.positions || [])) tickers.add(p.ticker);
+  for (const t of perfPriceCells.keys()) tickers.add(t);   // incl. sold-out names
   ws.send(JSON.stringify({ subscribe: [...tickers] }));
 }
 
@@ -688,6 +696,9 @@ function onTick(t) {
       setTimeout(() => { chartRedrawPending = false; drawChart(); }, 400);
     }
   }
+  // performance table's live Price column → update in place
+  const cell = perfPriceCells.get(t.ticker);
+  if (cell) cell.textContent = fmtMoney(t.price);
   // positions & tiles → recompute locally, no round trip
   const d = state.detail;
   if (!d) return;
