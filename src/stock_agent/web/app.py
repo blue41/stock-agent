@@ -596,7 +596,9 @@ async def ws_prices(ws: WebSocket) -> None:
             if subs:
                 await price_hub.subscribe(subs)
                 for t in subs:  # replay latest known tick immediately
-                    tick = price_hub.latest.get(t.strip().upper())
+                    # fresh-only: replaying an old tick as "live" once showed a
+                    # 36h-old price straight through a 10% crash
+                    tick = price_hub.latest_fresh(t.strip().upper())
                     if tick:
                         try:
                             q.put_nowait(tick)

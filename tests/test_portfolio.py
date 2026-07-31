@@ -389,6 +389,34 @@ def test_stream_normalizers():
     assert normalize_finnhub({"type": "ping"}) == []
 
 
+def test_tick_freshness():
+    """A dead upstream must never keep presenting its last tick as live."""
+    from datetime import timedelta
+
+    from stock_agent.data.stream import PriceHub, is_fresh
+
+    now = datetime(2026, 7, 31, 15, 0, tzinfo=timezone.utc)
+    tick = lambda age_s: {  # noqa: E731
+        "ticker": "AAPL", "price": 340.22, "change_pct": None,
+        "at": (now - timedelta(seconds=age_s)).isoformat(),
+    }
+    assert is_fresh(tick(30), now=now)
+    assert is_fresh(tick(119), now=now)
+    assert not is_fresh(tick(121), now=now)
+    assert not is_fresh(tick(36 * 3600), now=now)     # the real-world case
+    assert not is_fresh(None, now=now)
+    assert not is_fresh({"ticker": "AAPL", "price": 1.0}, now=now)  # no timestamp
+    assert not is_fresh({**tick(0), "at": "garbage"}, now=now)
+
+    # latest_fresh: stale ticks are remembered but never replayed
+    hub = PriceHub()
+    hub.push(tick(36 * 3600))
+    assert hub.latest["AAPL"]["price"] == 340.22      # recorded…
+    assert hub.latest_fresh("AAPL") is None           # …but not served as live
+    hub.push({**tick(0), "at": datetime.now(timezone.utc).isoformat()})
+    assert hub.latest_fresh("AAPL") is not None
+
+
 def test_price_hub_fanout():
     import asyncio
 

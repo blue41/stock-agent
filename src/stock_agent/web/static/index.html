@@ -688,6 +688,9 @@ function wsConnect() {
 
 function onTick(t) {
   if (!t || !t.ticker || typeof t.price !== "number") return;
+  // Never let an old tick overwrite fresher REST data (dead upstreams replay
+  // their last price; 2 minutes matches the server's freshness cap).
+  if (t.at && Date.now() - Date.parse(t.at) > 120_000) return;
   // charted ticker → move the live end of the line (throttled redraw)
   if (t.ticker === state.ticker && state.points.length) {
     state.points[state.points.length - 1].close = t.price;

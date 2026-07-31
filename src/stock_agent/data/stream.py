@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 log = logging.getLogger("stock_agent.stream")
@@ -60,6 +61,29 @@ def normalize_finnhub(payload: dict) -> list[dict]:
     return out
 
 
+# A tick older than this is history, not a price. Replaying or rendering it
+# as live silently misprices portfolios (a dead upstream once showed a
+# 36-hour-old AAPL price through a 10% crash).
+MAX_TICK_AGE_S = 120.0
+
+# During market hours, liquid tickers trade continuously; a silent stream
+# this long means the connection zombied (TCP alive, no data, no error) and
+# must be torn down and rebuilt.
+STREAM_SILENCE_TIMEOUT_S = 300.0
+
+
+def is_fresh(tick: dict | None, max_age_s: float = MAX_TICK_AGE_S, now: datetime | None = None) -> bool:
+    """True when the tick's ``at`` timestamp is within ``max_age_s``."""
+    if not tick or not tick.get("at"):
+        return False
+    try:
+        at = datetime.fromisoformat(tick["at"])
+    except (TypeError, ValueError):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return (now - at).total_seconds() <= max_age_s
+
+
 # --------------------------------------------------------------------------- #
 # Hub
 # --------------------------------------------------------------------------- #
@@ -70,6 +94,7 @@ class PriceHub:
         self._subscribed: set[str] = set()
         self._pending: set[str] = set()
         self._task: asyncio.Task | None = None
+        self._last_push: float | None = None  # monotonic time of the last tick
 
     @property
     def source_name(self) -> str:
@@ -87,11 +112,18 @@ class PriceHub:
     def push(self, tick: dict) -> None:
         """Record + fan out one tick (also used by the dev injection hook)."""
         self.latest[tick["ticker"]] = tick
+        self._last_push = time.monotonic()
         for q in list(self._clients):
             try:
                 q.put_nowait(tick)
             except asyncio.QueueFull:  # slow client: drop, never block the hub
                 pass
+
+    def latest_fresh(self, ticker: str) -> dict | None:
+        """The last tick for ``ticker`` — only if it's recent enough to show
+        as a live price. Stale ticks are never replayed to clients."""
+        tick = self.latest.get(ticker)
+        return tick if is_fresh(tick) else None
 
     async def subscribe(self, tickers: list[str]) -> None:
         new = {t.strip().upper() for t in tickers if t and t.strip()}
@@ -106,19 +138,34 @@ class PriceHub:
         delay = 5
         while True:
             try:
+                # force a full resubscribe on every (re)connect
+                self._pending |= self._subscribed
+                self._subscribed = set()
                 if self.source_name == "finnhub":
                     await self._run_finnhub()
                 else:
                     await self._run_yahoo()
                 delay = 5
+                await asyncio.sleep(delay)  # clean close → reconnect, unhurried
             except Exception as exc:
                 log.warning("price stream (%s) error: %s — retry in %ss",
                             self.source_name, exc, delay)
-                # force a full resubscribe on reconnect
-                self._pending |= self._subscribed
-                self._subscribed = set()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 120)
+
+    def _stream_is_silent(self, connected_at: float) -> bool:
+        """Detect a zombied connection: no ticks while the market is open.
+
+        Outside market hours silence is normal, so the watchdog only counts
+        silence during trading. A dead-but-open TCP connection otherwise
+        streams nothing forever and the hub keeps replaying ancient prices.
+        """
+        from .market import is_us_market_open
+
+        if not is_us_market_open() or not self._subscribed:
+            return False
+        anchor = self._last_push if self._last_push is not None else connected_at
+        return time.monotonic() - anchor > STREAM_SILENCE_TIMEOUT_S
 
     async def _run_yahoo(self) -> None:
         import yfinance as yf
@@ -129,6 +176,8 @@ class PriceHub:
                 self.push(tick)
 
         async with yf.AsyncWebSocket() as ws:
+            connected_at = time.monotonic()
+            self._last_push = None  # judge this connection on its own ticks
             listen_task = asyncio.create_task(ws.listen(on_message))
             try:
                 while not listen_task.done():
@@ -137,6 +186,11 @@ class PriceHub:
                         await ws.subscribe(sorted(batch))
                         self._subscribed |= batch
                         log.info("yahoo stream subscribed: %s", sorted(self._subscribed))
+                    if self._stream_is_silent(connected_at):
+                        raise TimeoutError(
+                            f"no ticks for {STREAM_SILENCE_TIMEOUT_S:.0f}s during "
+                            "market hours — reconnecting"
+                        )
                     await asyncio.sleep(1)
                 # surface listener errors to the retry loop
                 listen_task.result()
@@ -150,9 +204,14 @@ class PriceHub:
         async with websockets.connect(
             f"wss://ws.finnhub.io?token={token}", ping_interval=20
         ) as ws:
-            self._pending |= self._subscribed
-            self._subscribed = set()
+            connected_at = time.monotonic()
+            self._last_push = None
             while True:
+                if self._stream_is_silent(connected_at):
+                    raise TimeoutError(
+                        f"no ticks for {STREAM_SILENCE_TIMEOUT_S:.0f}s during "
+                        "market hours — reconnecting"
+                    )
                 if self._pending:
                     batch, self._pending = self._pending, set()
                     for t in sorted(batch):
