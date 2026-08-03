@@ -165,6 +165,11 @@ def journal_list(
         if it["body"]:
             for line in it["body"].splitlines():
                 console.print(f"    {line}")
+        summary = it.get("summary")
+        if summary and summary.get("sentence"):
+            console.print(f"    [cyan]✦ {summary['sentence']}[/cyan]")
+            for point in summary.get("points", []):
+                console.print(f"      [dim]• {point}[/dim]")
         console.print()
 
 

@@ -144,6 +144,27 @@ async def _order_queue_loop() -> None:
         await asyncio.sleep(30)
 
 
+async def _summarizer_loop() -> None:
+    """Digest new journal entries in the background (needs ANTHROPIC_API_KEY)."""
+    from ..ai.summarizer import summarize_missing
+
+    await asyncio.sleep(10)  # let startup settle
+    while True:
+        try:
+            cfg = load_config()
+            if cfg.ai_enabled:
+                def _pass():
+                    with get_session() as s:
+                        return summarize_missing(s, limit=10, config=cfg)
+
+                done = await asyncio.to_thread(_pass)
+                if done:
+                    log.info("summarized %s journal entr%s", done, "y" if done == 1 else "ies")
+        except Exception as exc:
+            log.warning("journal summarizer error: %s", exc)
+        await asyncio.sleep(300)
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     init_engine()
@@ -151,6 +172,7 @@ async def _startup() -> None:
     with get_session() as s:
         service.ensure_base_accounts(s)
     asyncio.create_task(_order_queue_loop())
+    asyncio.create_task(_summarizer_loop())
 
     cfg = load_config()
     _ai_status["panel"] = cfg.show_ai_panel
@@ -668,6 +690,22 @@ def journal_add(
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
         return {"id": e.id, "at": e.created_at.isoformat()}
+
+
+@app.post("/api/journal/summarize")
+def journal_summarize() -> dict:
+    """Run one summarization pass now (the background loop also does this
+    every 5 minutes). Requires ANTHROPIC_API_KEY."""
+    from ..ai.summarizer import summarize_missing
+
+    cfg = load_config()
+    if not cfg.ai_enabled:
+        raise HTTPException(
+            400, "Journal summaries need ANTHROPIC_API_KEY. Set it in .env."
+        )
+    with get_session() as s:
+        done = summarize_missing(s, limit=10, config=cfg)
+    return {"summarized": done}
 
 
 # --------------------------------------------------------------------------- #
