@@ -72,6 +72,8 @@ def list_journal(
 def timeline(session: Session, account: Account, limit: int = 50) -> list[dict]:
     """Unified per-account activity feed: journal entries + the trade ledger
     (merged at read time — trades are never duplicated into the journal)."""
+    from ..ai.summarizer import public_summary
+
     items: list[dict] = [
         {
             "type": "journal",
@@ -79,6 +81,7 @@ def timeline(session: Session, account: Account, limit: int = 50) -> list[dict]:
             "title": e.title,
             "body": e.body,
             "payload": e.payload,
+            "summary": public_summary(e.summary),
             "at": e.created_at.isoformat(),
         }
         for e in list_journal(session, account, limit)

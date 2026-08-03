@@ -72,6 +72,9 @@ class JournalEntry(Base):
     body: Mapped[str] = mapped_column(Text)
     # Structured detail (e.g. the AI round's decisions) for programmatic use.
     payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # AI-generated digest: {"sentence": str, "points": [str, ...]}. Filled in
+    # by the background summarizer (needs ANTHROPIC_API_KEY); None until then.
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True
     )

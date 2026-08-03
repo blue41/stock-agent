@@ -389,6 +389,35 @@ def test_stream_normalizers():
     assert normalize_finnhub({"type": "ping"}) == []
 
 
+def test_journal_summarizer_pass(session, monkeypatch):
+    """Long entries get digests, short ones get the skip sentinel, and the
+    timeline serves summaries (skip sentinel → None)."""
+    from stock_agent.ai import summarizer
+
+    acct = service.create_account(session, "digest")           # logs 1 activity entry
+    long_body = "The fund rotated into energy because " + "x" * 300
+    e_long = service.add_journal_entry(session, acct, long_body, title="Rotation")
+    e_short = service.add_journal_entry(session, acct, "Quick note.")
+
+    # activity entries are not candidates; both notes are
+    cand = summarizer.candidates(session)
+    assert {c.id for c in cand} == {e_long.id, e_short.id}
+
+    monkeypatch.setattr(
+        summarizer, "summarize_text",
+        lambda title, body, cfg: {"sentence": "Rotated into energy.", "points": ["XOM up", "CVX added"]},
+    )
+    done = summarizer.summarize_missing(session, config=object())
+    assert done == 1                                           # only the long entry
+    assert e_long.summary["sentence"] == "Rotated into energy."
+    assert e_short.summary == summarizer.SKIPPED               # decided, not re-examined
+    assert summarizer.candidates(session) == []                # nothing left to do
+
+    by_title = {i["title"]: i for i in service.timeline(session, acct) if i["kind"] == "note"}
+    assert by_title["Rotation"]["summary"]["points"] == ["XOM up", "CVX added"]
+    assert by_title[None]["summary"] is None                   # sentinel hidden from clients
+
+
 def test_tick_freshness():
     """A dead upstream must never keep presenting its last tick as live."""
     from datetime import timedelta

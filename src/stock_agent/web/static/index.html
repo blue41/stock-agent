@@ -872,6 +872,24 @@ async function refreshJournal() {
       const long = (it.body || "").length > 400;
       body.textContent = long ? it.body.slice(0, 400) + "…" : (it.body || "");
       box.append(head, title, body);
+      // AI digest: one sentence + bullets under the entry (when generated)
+      if (it.summary && it.summary.sentence) {
+        const sum = document.createElement("div");
+        sum.style.cssText =
+          "margin-top:6px;padding:6px 10px;border-left:2px solid var(--series-1);" +
+          "font-size:12px;background:color-mix(in srgb, var(--series-1) 5%, transparent)";
+        const s = document.createElement("div");
+        s.style.cssText = "color:var(--text-primary)";
+        s.textContent = "✦ " + it.summary.sentence;             // model output → textContent
+        sum.appendChild(s);
+        for (const p of (it.summary.points || [])) {
+          const li = document.createElement("div");
+          li.style.cssText = "color:var(--text-secondary);margin-top:2px;padding-left:10px";
+          li.textContent = "• " + p;
+          sum.appendChild(li);
+        }
+        box.appendChild(sum);
+      }
       if (long) {
         const more = document.createElement("button");
         more.textContent = "Show full entry";

@@ -33,6 +33,9 @@ def _migrate(engine) -> None:
             conn.execute(
                 text("ALTER TABLE accounts ADD COLUMN is_default BOOLEAN DEFAULT 0 NOT NULL")
             )
+        cols = {r[1] for r in conn.execute(text("PRAGMA table_info(journal_entries)"))}
+        if cols and "summary" not in cols:
+            conn.execute(text("ALTER TABLE journal_entries ADD COLUMN summary JSON"))
 
 
 def init_engine(config: Config | None = None):
