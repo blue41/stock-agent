@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stock-agent — agent journals</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- media=print + onload swap: the font CSS must never block first paint -->
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<style>
+  :root {
+    --bg: #0a0c0f; --panel: #0e1115; --panel-2: #0c0f12;
+    --line: #1a1f25; --line-2: #14181d; --line-3: #232a31; --grid: #171c22;
+    --ink: #e8eaed; --ink-hi: #f3f5f7; --ink-2: #8a929b; --ink-3: #6c757e;
+    --ink-4: #545c65; --ink-5: #454d56; --ink-6: #3d454e;
+    --up: #5fd39a; --up-dim: #3f8c68; --down: #e8705f; --down-dim: #8c4a3f;
+    --gold: #c9a86a; --gold-hi: #e2c894; --blue: #7fa8d6;
+    --sans: 'IBM Plex Sans', system-ui, sans-serif;
+    --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { background: var(--bg); }
+  body { font: 14px/1.5 var(--sans); color: var(--ink); padding-bottom: 96px; }
+  a { color: var(--gold); text-decoration: none; }
+  a:hover { color: var(--gold-hi); }
+  ::selection { background: var(--gold); color: var(--bg); }
+  button, input { font-family: var(--sans); }
+
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: 1ms !important; animation-delay: 0ms !important; } }
+  body.settled * { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+
+  /* ------------------------------ header ------------------------------ */
+  header.top {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; gap: 24px;
+    padding: 0 40px; height: 60px;
+    background: rgba(10,12,15,0.86); backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; color: inherit; }
+  .brand:hover .name { color: var(--gold); }
+  .brand .name { font-family: var(--mono); font-size: 14px; font-weight: 500; }
+  .brand .sub { font-size: 11px; color: var(--ink-4); }
+  header.top nav { display: flex; gap: 22px; font-size: 12.5px; }
+  header.top nav a { color: var(--ink-2); }
+  header.top nav a:hover { color: var(--ink); }
+  header.top nav a.here { color: var(--ink); border-bottom: 1px solid var(--gold); padding-bottom: 3px; }
+  .spacer { flex: 1; }
+  #asOf { font-size: 11.5px; color: var(--ink-4); font-family: var(--mono); white-space: nowrap; }
+
+  .seg { display: flex; gap: 1px; border: 1px solid #1e242a; border-radius: 2px; overflow: hidden; flex: none; }
+  .seg button { padding: 6px 14px; border: 0; background: var(--panel-2); color: var(--ink-3); font-size: 11.5px; cursor: pointer; }
+  .seg button.on { background: #1e242a; color: var(--ink); }
+
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 0 40px; }
+  .rule { border-top: 1px solid #161a1f; }
+  .eyebrow { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-4); }
+  h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .h2sub { font-size: 11.5px; color: var(--ink-4); }
+  .empty { color: var(--ink-4); font-size: 12.5px; padding: 32px 4px; }
+
+  /* ------------------------------ controls ---------------------------- */
+  .bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 22px; }
+  .bar .lbl { font-size: 10px; letter-spacing: 0.13em; text-transform: uppercase; color: var(--ink-5); margin-right: 2px; }
+  .agents { display: flex; gap: 8px; flex-wrap: wrap; }
+  .agentchip {
+    display: flex; align-items: center; gap: 9px; padding: 6px 12px 6px 10px;
+    border: 1px solid var(--line-3); border-radius: 2px; background: var(--panel-2);
+    color: var(--ink); font-size: 12px; cursor: pointer; transition: opacity 120ms, border-color 120ms;
+  }
+  .agentchip:hover { border-color: var(--ink-5); }
+  .agentchip .mark { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .agentchip .n { font-family: var(--mono); font-size: 10.5px; color: var(--ink-4); }
+  .agentchip.off { opacity: 0.38; }
+  .agentchip.off:hover { opacity: 0.6; }
+  .linkbtn {
+    border: 0; background: none; padding: 0; cursor: pointer;
+    color: var(--gold); font-size: 11.5px; border-bottom: 1px solid #4a3f2c;
+  }
+  .linkbtn:hover { color: var(--gold-hi); }
+  .linkbtn:disabled { color: var(--ink-4); border-color: transparent; cursor: default; }
+  .search {
+    display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 32px; min-width: 260px;
+    border: 1px solid var(--line-3); border-radius: 2px; background: var(--panel-2);
+  }
+  .search .prompt { font-family: var(--mono); font-size: 12px; color: var(--ink-5); }
+  .search input { flex: 1; background: none; border: 0; outline: none; color: var(--ink); font-size: 12.5px; }
+  .search input::placeholder { color: var(--ink-4); }
+  .count { font-size: 11.5px; color: var(--ink-4); margin-left: auto; white-space: nowrap; }
+
+  /* ------------------------------ stream ------------------------------ */
+  .day { margin-top: 34px; animation: fadeUp 420ms both; }
+  .dayhead {
+    position: sticky; top: 60px; z-index: 10;
+    display: flex; align-items: baseline; gap: 12px; padding: 12px 0 10px;
+    background: rgba(10,12,15,0.92); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .dayhead .d { font-family: var(--mono); font-size: 12.5px; color: var(--ink); }
+  .dayhead .rel { font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--gold); }
+  .dayhead .n { font-size: 11px; color: var(--ink-4); margin-left: auto; font-family: var(--mono); }
+
+  .jentry { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 28px; padding: 26px 0; border-bottom: 1px solid var(--line-2); }
+  .jmeta { position: sticky; top: 108px; align-self: start; }
+  .jmeta .agent { display: flex; align-items: center; gap: 9px; font-size: 13px; color: var(--ink); min-width: 0; }
+  .jmeta .agent .mark { width: 2px; height: 16px; border-radius: 1px; flex: none; }
+  .jmeta .agent .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .jmeta .t { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); margin-top: 6px; padding-left: 11px; }
+  .jkind {
+    display: inline-block; margin: 12px 0 0 11px; padding: 3px 8px; border-radius: 2px;
+    font-size: 9.5px; letter-spacing: 0.1em; text-transform: uppercase;
+    border: 1px solid #25313d; color: var(--blue);
+  }
+  .jkind.gold { border-color: #3d3527; color: var(--gold); }
+  .jkind.plain { border-color: var(--line-3); color: var(--ink-3); }
+  .jbody { max-width: 78ch; min-width: 0; }
+  .jbody h3 { font-size: 16.5px; font-weight: 500; letter-spacing: -0.015em; line-height: 1.35; color: #f0f2f4; }
+  .jbody h3.trade { font-family: var(--mono); font-size: 15px; font-weight: 400; }
+  .jbody .pf { font-size: 11px; color: var(--ink-4); margin-top: 4px; font-family: var(--mono); }
+  .jbody .text { margin-top: 12px; font-size: 13.5px; line-height: 1.7; color: #a8b0b8; white-space: pre-wrap; overflow-wrap: break-word; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .jentry.compact { grid-template-columns: 250px minmax(0, 1fr); gap: 20px; padding: 12px 0; cursor: pointer; }
+  .jentry.compact:hover { background: #0d1014; }
+  .jentry.compact .jbody h3 { font-size: 14px; }
+  .jentry.compact .jmeta { position: static; display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .jentry.compact .jmeta .agent { flex: 1; min-width: 0; }
+  .jentry.compact .jmeta .t, .jentry.compact .jkind { margin: 0; padding: 0; white-space: nowrap; flex: none; }
+  .jbody .line { margin-top: 3px; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+  .centry.compact { cursor: pointer; }
+  .centry.compact:hover .ch { color: var(--gold-hi); }
+  .morebtn {
+    margin-top: 14px; padding: 0; border: 0; background: none; color: var(--gold);
+    font-size: 12px; cursor: pointer; border-bottom: 1px solid #4a3f2c;
+  }
+  .morebtn:hover { color: var(--gold-hi); }
+  .digest { margin-top: 14px; }
+  .digest .dlabel { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: #4f575f; }
+  .digest .sent { margin-top: 8px; font-size: 13.5px; line-height: 1.6; color: #cfc3ad; }
+  .digest .pt { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; margin-top: 7px; font-size: 13px; line-height: 1.6; color: #b9c0c7; }
+  .digest .pt .b { color: var(--gold); font-family: var(--mono); font-size: 11px; padding-top: 2px; }
+
+  /* ------------------------------ columns ----------------------------- */
+  .colscroll { margin-top: 26px; overflow-x: auto; padding-bottom: 6px; }
+  .cols {
+    display: grid; gap: 1px; background: var(--line);
+    border: 1px solid var(--line); border-radius: 3px; overflow: hidden;
+  }
+  /* not sticky: the horizontal scroller would be its sticky ancestor and
+     offset it over the first day row instead of pinning it under the header */
+  .colhead {
+    display: flex; align-items: center; gap: 10px; padding: 14px 16px;
+    background: #10141a; border-bottom: 1px solid var(--line);
+  }
+  .colhead .mark { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .colhead .nm { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .colhead .n { font-family: var(--mono); font-size: 10.5px; color: var(--ink-4); margin-left: auto; }
+  .colday {
+    grid-column: 1 / -1; display: flex; align-items: baseline; gap: 12px;
+    padding: 10px 16px 8px; background: var(--panel-2); border-top: 1px solid var(--line);
+  }
+  .colday .d { font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+  .colday .rel { font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--gold); }
+  .cell { background: var(--panel); padding: 8px 16px 12px; min-width: 0; }
+  .cell .none { color: var(--ink-6); font-family: var(--mono); font-size: 11px; padding: 8px 0; }
+  .centry { padding: 12px 0; border-bottom: 1px solid var(--line-2); min-width: 0; }
+  .centry:last-child { border-bottom: 0; }
+  .centry .ct { display: flex; align-items: baseline; gap: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-4); }
+  .centry .ct .kd { font-size: 9px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-5); }
+  .centry .ch { font-size: 13px; font-weight: 500; color: #f0f2f4; margin-top: 5px; line-height: 1.4; overflow-wrap: break-word; }
+  .centry .ch.trade { font-family: var(--mono); font-weight: 400; font-size: 12.5px; }
+  .centry .cs { font-size: 12.5px; line-height: 1.6; color: #b9c0c7; margin-top: 6px; overflow-wrap: break-word; }
+  .centry .cs.raw { color: #98a0a8; white-space: pre-wrap; }
+  .centry .pts { margin-top: 6px; }
+  .centry .pt { display: grid; grid-template-columns: 12px minmax(0, 1fr); gap: 6px; margin-top: 5px; font-size: 12px; line-height: 1.55; color: #a8b0b8; }
+  .centry .pt .b { color: var(--gold); font-family: var(--mono); font-size: 10.5px; padding-top: 1px; }
+  .centry .morebtn { margin-top: 10px; font-size: 11.5px; }
+
+  @media (max-width: 1180px) {
+    header.top { padding: 0 20px; }
+    .wrap { padding-left: 20px; padding-right: 20px; }
+    .jentry { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+    .jmeta { position: static; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .jmeta .t, .jkind { margin: 0; padding-left: 0; }
+  }
+  @media (max-width: 900px) {
+    header.top nav { display: none; }
+    .count { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+
+  <header class="top">
+    <a class="brand" href="/" title="Back to stats">
+      <span class="name">stock-agent</span>
+      <span class="sub">agent journals</span>
+    </a>
+    <nav>
+      <a href="/dashboard#positions">Positions</a>
+      <a href="/dashboard#activity">Agent</a>
+      <a href="/dashboard#journal">Journal</a>
+      <a href="/journals" class="here">Agent journals</a>
+      <a href="/">Stats</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="seg" id="viewSeg" aria-label="Layout">
+      <button data-v="stream">Stream</button>
+      <button data-v="columns">Columns</button>
+    </div>
+    <div id="asOf"></div>
+  </header>
+
+  <div class="wrap">
+
+    <section style="padding-top:34px">
+      <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+        <h2>Every agent, one journal</h2>
+        <span class="h2sub">what each AI account wrote, merged by time — read-only, no token needed</span>
+        <button id="jSummarize" class="linkbtn" style="margin-left:auto">Summarize new entries</button>
+      </div>
+
+      <div class="bar">
+        <span class="lbl">Agents</span>
+        <div class="agents" id="agentChips"></div>
+        <button id="allAgents" class="linkbtn" hidden>Show all</button>
+      </div>
+
+      <div class="bar" style="margin-top:14px">
+        <span class="lbl">Show</span>
+        <div class="seg" id="kindSeg" aria-label="Entry kinds">
+          <button data-k="note" class="on">Notes</button>
+          <button data-k="trade" class="on">Trades</button>
+          <button data-k="activity">Activity</button>
+        </div>
+        <div class="seg" id="rangeSeg" aria-label="Range">
+          <button data-r="1">Today</button>
+          <button data-r="7">7d</button>
+          <button data-r="30">30d</button>
+          <button data-r="0">All</button>
+        </div>
+        <div class="seg" id="densitySeg" aria-label="Detail">
+          <button data-d="compact">Compact</button>
+          <button data-d="full">Full</button>
+        </div>
+        <div class="search">
+          <span class="prompt">/</span>
+          <input id="q" placeholder="Search titles, bodies, agents…" aria-label="Search entries">
+        </div>
+        <span class="count" id="count"></span>
+      </div>
+      <div id="msg" style="font-size:11.5px;color:var(--ink-3);min-height:16px;margin-top:8px"></div>
+    </section>
+
+    <div id="stream"></div>
+    <div id="columns" class="colscroll" hidden></div>
+    <div class="empty" id="empty" hidden>No entries match.</div>
+
+  </div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+/* ---------------- timezone: follow the dashboard's choice ---------------- */
+const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const tz = localStorage.getItem("tz") || null;           // set by the dashboard picker
+const activeTz = () => tz || browserTz;
+const dtOpts = o => ({ ...o, timeZone: activeTz() });
+const fmtDateOnly = (v, o) => new Date(v).toLocaleDateString(undefined, dtOpts(o));
+const fmtTimeOnly = (v, o) => new Date(v).toLocaleTimeString(undefined, dtOpts(o));
+// Calendar-day key in the active zone (YYYY-MM-DD) so grouping matches the
+// dashboard's notion of "today" rather than UTC.
+const dayKey = v => new Date(v).toLocaleDateString("en-CA", dtOpts({ year: "numeric", month: "2-digit", day: "2-digit" }));
+
+const AGENT_COLORS = ["#c9a86a", "#7fa8d6", "#5fd39a", "#e8705f", "#8f7fb8", "#6fb69a", "#a68c7a", "#5f7d8c"];
+const KIND_LABEL = { ai_round: "AI round", trade: "Trade", activity: "Activity", note: "Note" };
+const KIND_CLASS = { ai_round: "jkind gold", trade: "jkind", activity: "jkind plain", note: "jkind gold" };
+// UI kind groups → timeline kinds (AI rounds count as notes)
+const KIND_GROUP = { note: ["note", "ai_round"], trade: ["trade"], activity: ["activity"] };
+
+const state = {
+  accounts: [], items: [],
+  hidden: new Set(),                                      // agent names filtered out
+  kinds: new Set(["note", "trade"]),
+  q: "",
+  view: localStorage.getItem("journalsView") === "columns" ? "columns" : "stream",
+  density: localStorage.getItem("journalsDensity") === "full" ? "full" : "compact",
+  days: Number(localStorage.getItem("journalsDays") ?? 7),   // 0 = everything
+  expanded: new Set(),                                    // entry keys kept open across refreshes
+  fingerprint: "",
+};
+const entryKey = it => `${it.account}|${it.at}|${it.kind}|${it.title || ""}`;
+const colorFor = name => {
+  const i = state.accounts.findIndex(a => a.name === name);
+  return AGENT_COLORS[(i < 0 ? 0 : i) % AGENT_COLORS.length];
+};
+
+/* ---------------- data ---------------- */
+async function load(force) {
+  try {
+    const r = await fetch("/api/journal/agents?limit=200");
+    if (!r.ok) throw new Error(r.statusText);
+    const data = await r.json();
+    state.accounts = data.accounts || [];
+    state.items = data.items || [];
+    $("asOf").textContent = "updated " + new Date().toLocaleTimeString(undefined, dtOpts({ hour: "numeric", minute: "2-digit", second: "2-digit" }));
+    const fp = JSON.stringify(state.items.map(i => [i.account, i.at, i.kind, !!(i.summary && i.summary.sentence)]));
+    const changed = fp !== state.fingerprint;
+    state.fingerprint = fp;
+    if (changed || force) { renderChips(); renderAll(); }
+  } catch (e) {
+    $("msg").textContent = "Couldn't load journals: " + e.message;
+  }
+}
+
+/* ---------------- filters ---------------- */
+function visibleItems() {
+  const kinds = new Set([...state.kinds].flatMap(k => KIND_GROUP[k] || [k]));
+  const q = state.q.trim().toLowerCase();
+  // Calendar-day cutoff in the active zone: "Today" = today's entries only.
+  const cutoff = state.days ? dayKey(Date.now() - (state.days - 1) * 86_400_000) : "";
+  return state.items.filter(it =>
+    !state.hidden.has(it.account) && kinds.has(it.kind) && dayKey(it.at) >= cutoff &&
+    (!q || (it.title || "").toLowerCase().includes(q) || (it.body || "").toLowerCase().includes(q)
+        || it.account.toLowerCase().includes(q)));
+}
+const visibleAgents = () => state.accounts.filter(a => !state.hidden.has(a.name));
+
+function groupByDay(items) {
+  const groups = [];                                      // preserves newest-first order
+  const idx = new Map();
+  for (const it of items) {
+    const k = dayKey(it.at);
+    if (!idx.has(k)) { idx.set(k, groups.length); groups.push({ key: k, at: it.at, items: [] }); }
+    groups[idx.get(k)].items.push(it);
+  }
+  return groups;
+}
+function relDay(key) {
+  const today = dayKey(Date.now()), yest = dayKey(Date.now() - 86_400_000);
+  return key === today ? "Today" : key === yest ? "Yesterday" : "";
+}
+
+/* ---------------- shared pieces ---------------- */
+function mark(color, cls) {
+  const m = document.createElement("span");
+  m.className = cls || "mark";
+  m.style.background = color;
+  return m;
+}
+function digestBlock(sum, compact) {
+  const dig = document.createElement("div");
+  dig.className = compact ? "pts" : "digest";
+  if (!compact) {
+    const lbl = document.createElement("div"); lbl.className = "dlabel"; lbl.textContent = "Digest";
+    const sent = document.createElement("div"); sent.className = "sent";
+    sent.textContent = sum.sentence;                      // model output → textContent
+    dig.append(lbl, sent);
+  }
+  for (const p of (sum.points || [])) {
+    const pt = document.createElement("div"); pt.className = "pt";
+    const b = document.createElement("span"); b.className = "b"; b.textContent = "—";
+    const tx = document.createElement("span"); tx.textContent = p;
+    pt.append(b, tx);
+    dig.appendChild(pt);
+  }
+  return dig;
+}
+// Body text that can expand from a preview to the full entry, remembering the
+// choice across the 60s refresh so a page you're reading doesn't snap shut.
+function expandableText(it, previewChars, cls) {
+  const key = entryKey(it);
+  const text = document.createElement("div");
+  text.className = cls;
+  const full = it.body || "";
+  const long = full.length > previewChars;
+  const wrap = document.createElement("div");
+  const show = open => {
+    // previewChars 0 = nothing until opened (a digest already stands in for it)
+    text.hidden = !open && long && previewChars === 0;
+    text.textContent = open || !long ? full : full.slice(0, previewChars) + "…";
+    more.textContent = open ? "Show less" : "Show full entry";
+    more.hidden = !long;
+  };
+  const more = document.createElement("button");
+  more.className = "morebtn";
+  more.addEventListener("click", () => {
+    if (state.expanded.has(key)) state.expanded.delete(key); else state.expanded.add(key);
+    show(state.expanded.has(key));
+  });
+  show(state.expanded.has(key));
+  if (!full) text.style.display = "none";
+  wrap.append(text, more);
+  return wrap;
+}
+
+// Compact mode: one line per entry (digest sentence, else the opening words);
+// click the entry to open it in place.
+const isOpen = it => state.density === "full" || state.expanded.has(entryKey(it));
+function oneLine(it, cls) {
+  const s = document.createElement("div");
+  s.className = cls + " clamp";
+  const sum = it.summary && it.summary.sentence;
+  s.textContent = sum || (it.body || "").replace(/\s+/g, " ").slice(0, 240);
+  if (!s.textContent) s.hidden = true;
+  return s;
+}
+function toggleEntry(it) {
+  const k = entryKey(it);
+  if (state.expanded.has(k)) state.expanded.delete(k); else state.expanded.add(k);
+  renderAll();
+}
+function collapseBtn(it) {
+  const b = document.createElement("button");
+  b.className = "morebtn"; b.textContent = "Collapse";
+  b.addEventListener("click", () => toggleEntry(it));
+  return b;
+}
+
+/* ---------------- agent chips ---------------- */
+function renderChips() {
+  const box = $("agentChips");
+  box.replaceChildren();
+  for (const a of state.accounts) {
+    const chip = document.createElement("button");
+    chip.className = "agentchip" + (state.hidden.has(a.name) ? " off" : "");
+    chip.type = "button";
+    chip.title = state.hidden.has(a.name) ? "Show this agent" : "Hide this agent (shift-click to show only this one)";
+    const nm = document.createElement("span"); nm.textContent = a.name;   // renamable → textContent
+    const n = document.createElement("span"); n.className = "n"; n.textContent = a.entries;
+    chip.append(mark(colorFor(a.name)), nm, n);
+    chip.addEventListener("click", e => {
+      if (e.shiftKey) {                                   // solo
+        state.hidden = new Set(state.accounts.map(x => x.name).filter(x => x !== a.name));
+      } else if (state.hidden.has(a.name)) state.hidden.delete(a.name);
+      else state.hidden.add(a.name);
+      renderChips(); renderAll();
+    });
+    box.appendChild(chip);
+  }
+  $("allAgents").hidden = state.hidden.size === 0;
+}
+$("allAgents").addEventListener("click", () => { state.hidden.clear(); renderChips(); renderAll(); });
+
+/* ---------------- stream view ---------------- */
+function renderStream(groups) {
+  const root = $("stream");
+  root.replaceChildren();
+  for (const g of groups) {
+    const day = document.createElement("section");
+    day.className = "day";
+    const head = document.createElement("div");
+    head.className = "dayhead";
+    const d = document.createElement("span"); d.className = "d";
+    d.textContent = fmtDateOnly(g.at, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+    head.appendChild(d);
+    const rel = relDay(g.key);
+    if (rel) { const r = document.createElement("span"); r.className = "rel"; r.textContent = rel; head.appendChild(r); }
+    const n = document.createElement("span"); n.className = "n";
+    n.textContent = g.items.length + (g.items.length === 1 ? " entry" : " entries");
+    head.appendChild(n);
+    day.appendChild(head);
+
+    for (const it of g.items) {
+      const art = document.createElement("article");
+      art.className = "jentry";
+
+      const meta = document.createElement("div");
+      meta.className = "jmeta";
+      const ag = document.createElement("div"); ag.className = "agent";
+      const nm = document.createElement("span"); nm.className = "nm"; nm.textContent = it.account;
+      ag.append(mark(colorFor(it.account)), nm);
+      const tEl = document.createElement("div"); tEl.className = "t";
+      tEl.textContent = fmtTimeOnly(it.at, { hour: "numeric", minute: "2-digit" });
+      const kEl = document.createElement("div");
+      kEl.className = KIND_CLASS[it.kind] || "jkind plain";
+      kEl.textContent = KIND_LABEL[it.kind] || it.kind;
+      meta.append(ag, tEl);
+      if (isOpen(it) || it.kind !== "note") meta.appendChild(kEl);
+
+      const body = document.createElement("div");
+      body.className = "jbody";
+      if (it.title) {
+        const h = document.createElement("h3");
+        h.textContent = it.title;                         // untrusted → textContent
+        if (it.kind === "trade") {
+          h.className = "trade";
+          h.style.color = /^SELL/.test(it.title) ? "var(--down)" : "var(--up)";
+        }
+        body.appendChild(h);
+      }
+      if (it.kind === "trade" && it.payload && it.payload.portfolio) {
+        const pf = document.createElement("div"); pf.className = "pf";
+        pf.textContent = "portfolio · " + it.payload.portfolio;
+        body.appendChild(pf);
+      }
+      const hasDigest = it.summary && it.summary.sentence;
+      if (!isOpen(it)) {
+        art.classList.add("compact");
+        if (it.kind !== "trade") body.appendChild(oneLine(it, "line"));
+        art.addEventListener("click", e => { if (!e.target.closest("button")) toggleEntry(it); });
+      } else if (state.density === "full") {
+        if (hasDigest) body.appendChild(digestBlock(it.summary, false));
+        // With a digest the full text is one click away; without, preview it.
+        body.appendChild(expandableText(it, hasDigest ? 0 : 420, "text"));
+      } else {                                            // opened from compact: everything
+        if (hasDigest) body.appendChild(digestBlock(it.summary, false));
+        body.appendChild(expandableText(it, Infinity, "text"));
+        body.appendChild(collapseBtn(it));
+      }
+      art.append(meta, body);
+      day.appendChild(art);
+    }
+    root.appendChild(day);
+  }
+}
+
+/* ---------------- columns view: one column per agent, rows per day ------- */
+function renderColumns(groups) {
+  const root = $("columns");
+  root.replaceChildren();
+  const agents = visibleAgents();
+  if (!agents.length) return;
+  const grid = document.createElement("div");
+  grid.className = "cols";
+  grid.style.gridTemplateColumns = `repeat(${agents.length}, minmax(300px, 1fr))`;
+  grid.style.minWidth = (agents.length * 300) + "px";   // overflow the wrapper → it scrolls sideways
+
+  for (const a of agents) {
+    const h = document.createElement("div");
+    h.className = "colhead";
+    const nm = document.createElement("span"); nm.className = "nm"; nm.textContent = a.name;
+    const n = document.createElement("span"); n.className = "n";
+    const shown = groups.reduce((s, g) => s + g.items.filter(i => i.account === a.name).length, 0);
+    n.textContent = shown;
+    h.append(mark(colorFor(a.name)), nm, n);
+    grid.appendChild(h);
+  }
+
+  for (const g of groups) {
+    const dh = document.createElement("div");
+    dh.className = "colday";
+    const d = document.createElement("span"); d.className = "d";
+    d.textContent = fmtDateOnly(g.at, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+    dh.appendChild(d);
+    const rel = relDay(g.key);
+    if (rel) { const r = document.createElement("span"); r.className = "rel"; r.textContent = rel; dh.appendChild(r); }
+    grid.appendChild(dh);
+
+    for (const a of agents) {
+      const cell = document.createElement("div");
+      cell.className = "cell";
+      const mine = g.items.filter(i => i.account === a.name);
+      if (!mine.length) {
+        const none = document.createElement("div"); none.className = "none"; none.textContent = "—";
+        cell.appendChild(none);
+      }
+      for (const it of mine) {
+        const e = document.createElement("div");
+        e.className = "centry";
+        const ct = document.createElement("div"); ct.className = "ct";
+        const t = document.createElement("span");
+        t.textContent = fmtTimeOnly(it.at, { hour: "numeric", minute: "2-digit" });
+        const kd = document.createElement("span"); kd.className = "kd"; kd.textContent = KIND_LABEL[it.kind] || it.kind;
+        ct.append(t, kd);
+        if (it.kind === "trade" && it.payload && it.payload.portfolio) {
+          const pf = document.createElement("span"); pf.textContent = "· " + it.payload.portfolio; ct.appendChild(pf);
+        }
+        e.appendChild(ct);
+        if (it.title) {
+          const h = document.createElement("div");
+          h.className = "ch" + (it.kind === "trade" ? " trade" : "");
+          h.textContent = it.title;
+          if (it.kind === "trade") h.style.color = /^SELL/.test(it.title) ? "var(--down)" : "var(--up)";
+          e.appendChild(h);
+        }
+        const hasDigest = it.summary && it.summary.sentence;
+        if (!isOpen(it)) {
+          e.classList.add("compact");
+          if (it.kind !== "trade") e.appendChild(oneLine(it, "cs"));
+          e.addEventListener("click", ev => { if (!ev.target.closest("button")) toggleEntry(it); });
+        } else {
+          if (hasDigest) {
+            const s = document.createElement("div"); s.className = "cs"; s.textContent = it.summary.sentence;
+            e.appendChild(s);
+            if ((it.summary.points || []).length) e.appendChild(digestBlock(it.summary, true));
+          }
+          e.appendChild(expandableText(it, state.density === "full" ? (hasDigest ? 0 : 240) : Infinity, "cs raw"));
+          if (state.density !== "full") e.appendChild(collapseBtn(it));
+        }
+        cell.appendChild(e);
+      }
+      grid.appendChild(cell);
+    }
+  }
+  root.appendChild(grid);
+}
+
+/* ---------------- orchestration ---------------- */
+function renderAll() {
+  const items = visibleItems();
+  const groups = groupByDay(items);
+  const agents = visibleAgents();
+  $("empty").hidden = items.length > 0;
+  $("stream").hidden = state.view !== "stream";
+  $("columns").hidden = state.view !== "columns";
+  if (state.view === "stream") { renderStream(groups); $("columns").replaceChildren(); }
+  else { renderColumns(groups); $("stream").replaceChildren(); }
+  const latest = items[0] ? fmtTimeOnly(items[0].at, { hour: "numeric", minute: "2-digit" }) : null;
+  $("count").textContent =
+    `${agents.length} of ${state.accounts.length} agents · ${items.length} entries` +
+    (groups.length ? ` across ${groups.length} day${groups.length === 1 ? "" : "s"}` : "") +
+    (latest ? ` · latest ${latest}` : "");
+  for (const b of $("viewSeg").querySelectorAll("button")) b.classList.toggle("on", b.dataset.v === state.view);
+  for (const b of $("densitySeg").querySelectorAll("button")) b.classList.toggle("on", b.dataset.d === state.density);
+  for (const b of $("rangeSeg").querySelectorAll("button")) b.classList.toggle("on", Number(b.dataset.r) === state.days);
+  requestAnimationFrame(() => document.body.classList.add("settled"));
+}
+
+$("viewSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.view = b.dataset.v;
+  localStorage.setItem("journalsView", state.view);
+  document.body.classList.remove("settled");             // new layout → replay entry animation once
+  renderAll();
+});
+$("rangeSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.days = Number(b.dataset.r);
+  localStorage.setItem("journalsDays", String(state.days));
+  renderAll();
+});
+$("densitySeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.density = b.dataset.d;
+  localStorage.setItem("journalsDensity", state.density);
+  state.expanded.clear();
+  renderAll();
+});
+$("kindSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  const k = b.dataset.k;
+  if (state.kinds.has(k)) state.kinds.delete(k); else state.kinds.add(k);
+  b.classList.toggle("on", state.kinds.has(k));
+  renderAll();
+});
+let qTimer = null;
+$("q").addEventListener("input", () => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => { state.q = $("q").value; renderAll(); }, 120);
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "/" && document.activeElement !== $("q")) { e.preventDefault(); $("q").focus(); }
+  if (e.key === "Escape" && document.activeElement === $("q")) { $("q").value = ""; state.q = ""; renderAll(); $("q").blur(); }
+});
+
+/* ---------------- digests on demand (same endpoint as the dashboard) ------ */
+$("jSummarize").addEventListener("click", async () => {
+  const btn = $("jSummarize"), msg = $("msg");
+  btn.disabled = true; msg.textContent = "";
+  let total = 0, stalled = false;
+  try {
+    let prevRemaining = Infinity;
+    for (;;) {
+      btn.textContent = "Summarizing…";
+      const r = await fetch("/api/journal/summarize", { method: "POST" });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.detail || r.statusText);
+      total += body.summarized || 0;
+      load(true);                                         // show digests as they land
+      const remaining = body.remaining || 0;
+      if (remaining === 0) break;
+      if (remaining >= prevRemaining) { stalled = true; break; }
+      prevRemaining = remaining;
+      btn.textContent = `Summarizing… ${remaining} left`;
+    }
+    msg.textContent = total ? `Summarized ${total} entr${total === 1 ? "y" : "ies"}.` + (stalled ? " Some could not be summarized." : "")
+                            : "Nothing new to summarize.";
+  } catch (e) { msg.textContent = e.message; }
+  finally { btn.disabled = false; btn.textContent = "Summarize new entries"; }
+});
+
+load(true);
+setInterval(() => load(false), 60_000);
+</script>
+</body>
+</html>

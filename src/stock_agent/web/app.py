@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import Lock
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from ..config import load_config
@@ -41,8 +41,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 # --------------------------------------------------------------------------- #
 # Fresh-enough window for REST quotes. The WebSocket stream carries live
 # ticks, so REST can afford a longer TTL — this keeps us under Yahoo's rate
-# limits with many positions polled by multiple viewers.
-_QUOTE_TTL = 10.0
+# limits with many positions polled by multiple viewers (the dashboard's 3s
+# detail poll re-reads every held ticker; the stats page adds ~17 more).
+_QUOTE_TTL = 30.0
 _quote_cache: dict[str, tuple[float, Quote]] = {}
 _cache_lock = Lock()
 
@@ -113,6 +114,7 @@ async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
             continue
         try:
             result = await asyncio.to_thread(_run_ai_round)
+            _perf_cache.clear()  # the round may have traded
             executed = sum(1 for d in result["decisions"] if d["executed"])
             _ai_status["last_run_at"] = datetime.now(timezone.utc).isoformat()
             _ai_status["last_summary"] = (
@@ -137,6 +139,8 @@ async def _order_queue_loop() -> None:
                         return service.process_pending_orders(s)
 
                 done = await asyncio.to_thread(_process)
+                if done:
+                    _perf_cache.clear()  # fills changed the ledger
                 for o in done:
                     log.info("queued order #%s → %s", o.id, o.status.value)
         except Exception as exc:
@@ -144,25 +148,16 @@ async def _order_queue_loop() -> None:
         await asyncio.sleep(30)
 
 
-async def _summarizer_loop() -> None:
-    """Digest new journal entries in the background (needs ANTHROPIC_API_KEY)."""
-    from ..ai.summarizer import summarize_missing
+# Strong references to the background loops: the event loop only keeps weak
+# refs to tasks, so an un-referenced task can be garbage-collected mid-flight —
+# silently killing order filling / summarizing / auto-trading.
+_background_tasks: set[asyncio.Task] = set()
 
-    await asyncio.sleep(10)  # let startup settle
-    while True:
-        try:
-            cfg = load_config()
-            if cfg.ai_enabled:
-                def _pass():
-                    with get_session() as s:
-                        return summarize_missing(s, limit=10, config=cfg)
 
-                done = await asyncio.to_thread(_pass)
-                if done:
-                    log.info("summarized %s journal entr%s", done, "y" if done == 1 else "ies")
-        except Exception as exc:
-            log.warning("journal summarizer error: %s", exc)
-        await asyncio.sleep(300)
+def _spawn(coro) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 @app.on_event("startup")
@@ -171,8 +166,7 @@ async def _startup() -> None:
     # Default human account + the AI trader account (with its own fund).
     with get_session() as s:
         service.ensure_base_accounts(s)
-    asyncio.create_task(_order_queue_loop())
-    asyncio.create_task(_summarizer_loop())
+    _spawn(_order_queue_loop())
 
     cfg = load_config()
     _ai_status["panel"] = cfg.show_ai_panel
@@ -184,7 +178,7 @@ async def _startup() -> None:
     else:
         lo, hi = cfg.ai_interval_min
         _ai_status.update(auto=True, reason=None, interval_min=[lo, hi])
-        asyncio.create_task(_autotrade_loop(lo, hi, cfg.ai_market_hours_only))
+        _spawn(_autotrade_loop(lo, hi, cfg.ai_market_hours_only))
         log.info("auto-trading enabled: every %s-%s min", lo, hi)
 
 
@@ -207,6 +201,9 @@ class CreatePortfolio(BaseModel):
 
 class AIRunRequest(BaseModel):
     watchlist: list[str] | None = None
+    # Which AI fund to run: account name ("Steady AI Trader") or portfolio name
+    # ("Steady AI Fund"). Omitted → the default (original) AI fund.
+    fund: str | None = None
 
 
 class CreateJournalNote(BaseModel):
@@ -222,13 +219,38 @@ class TradeRequest(BaseModel):
     quantity: float = Field(gt=0)
 
 
+class AnalyzeRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=12)
+    horizon: str = Field(default="3 months", max_length=40)
+    lookback_days: int = Field(default=365, ge=30, le=1825)
+
+
 # --------------------------------------------------------------------------- #
 # Routes
 # --------------------------------------------------------------------------- #
 @app.get("/")
 def index() -> FileResponse:
+    """Homepage: fleet stats — every portfolio ranked, market context, distributions."""
     # Revalidate on every load so UI upgrades apply without a hard refresh.
+    return FileResponse(STATIC_DIR / "stats.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/stats")
+def stats_page() -> RedirectResponse:
+    """Legacy URL for the stats page, which is now the homepage."""
+    return RedirectResponse("/", status_code=308)
+
+
+@app.get("/dashboard")
+def dashboard_page() -> FileResponse:
+    """Per-account live simulator: charts, positions, trading, journal."""
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/journals")
+def journals_page() -> FileResponse:
+    """Every AI agent's journal, side by side or as one merged stream."""
+    return FileResponse(STATIC_DIR / "journals.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/accounts")
@@ -319,8 +341,32 @@ def portfolio_detail(name: str) -> dict:
         cash = service.cash_balance(p)
         rows = []
         holdings = 0.0
-        for pos in service.positions(p):
-            price = _live_price(pos.ticker)   # never NaN — see _as_float
+        held = service.positions(p)
+
+        # Warm the quote cache for all positions concurrently: a cold cache
+        # otherwise serializes one upstream call per ticker, which is the
+        # difference between a snappy and a multi-second portfolio load.
+        def _try_quote(t: str) -> Quote | None:
+            try:
+                return cached_quote(t)
+            except MarketDataError:
+                return None
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        quotes: dict[str, Quote | None] = {}
+        if held:
+            with ThreadPoolExecutor(max_workers=min(8, len(held))) as ex:
+                tickers = [pos.ticker for pos in held]
+                quotes = dict(zip(tickers, ex.map(_try_quote, tickers)))
+
+        for pos in held:
+            price = prev_close = None
+            q = quotes.get(pos.ticker)
+            if q is not None:
+                if q.price is not None and math.isfinite(q.price):
+                    price = q.price
+                prev_close = q.previous_close
             mkt = pos.quantity * price if price is not None else None
             if mkt is not None:
                 holdings += mkt
@@ -330,6 +376,7 @@ def portfolio_detail(name: str) -> dict:
                     "quantity": pos.quantity,
                     "avg_cost": pos.avg_cost,
                     "price": price,
+                    "previous_close": prev_close,
                     "market_value": mkt,
                     "unrealized_pl": (mkt - pos.cost_basis) if mkt is not None else None,
                     "unrealized_pl_pct": (
@@ -350,14 +397,18 @@ def portfolio_detail(name: str) -> dict:
             "total_pl_pct": (
                 (total - p.initial_cash) / p.initial_cash * 100 if p.initial_cash else None
             ),
+            "created_at": service._aware(p.created_at).isoformat(),
             "positions": rows,
         }
 
 
 @app.post("/api/trade")
-def trade(body: TradeRequest) -> dict:
+def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
     """Execute at the live price — or, when the market is closed, queue the
-    order to fill at the open."""
+    order to fill at the open.
+
+    Trading on a token-protected account's portfolio requires that account's
+    token (same opt-in model as the journal); no token issued → open."""
     from ..db.models import PendingOrder
 
     try:
@@ -367,11 +418,17 @@ def trade(body: TradeRequest) -> dict:
     with get_session() as s:
         try:
             p = service.get_portfolio(s, body.portfolio)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+        if p.account:
+            _require_account_auth(s, p.account, authorization)
+        try:
             result = service.place_order(s, p, body.ticker, side, body.quantity)
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
         except MarketDataError as exc:
             raise HTTPException(502, str(exc))
+        _perf_cache.clear()  # the ledger changed — cached windows are stale
         if isinstance(result, PendingOrder):
             return {
                 "queued": True,
@@ -405,20 +462,24 @@ def list_orders(portfolio: str) -> list[dict]:
                 "ticker": o.ticker,
                 "side": o.side.value,
                 "quantity": o.quantity,
-                "created_at": o.created_at.isoformat(),
+                # _aware: naive SQLite timestamps parse as local time in JS
+                "created_at": service._aware(o.created_at).isoformat(),
             }
             for o in service.list_pending_orders(s, p)
         ]
 
 
 @app.delete("/api/orders/{order_id}")
-def cancel_order(order_id: int) -> dict:
+def cancel_order(order_id: int, authorization: str | None = Header(None)) -> dict:
     from ..db.models import PendingOrder
 
     with get_session() as s:
         order = s.get(PendingOrder, order_id)
         if not order:
             raise HTTPException(404, f"No order #{order_id}.")
+        acct = order.portfolio.account if order.portfolio else None
+        if acct:  # token-protected account → cancelling needs its token
+            _require_account_auth(s, acct, authorization)
         try:
             service.cancel_order(s, order)
         except service.PortfolioError as exc:
@@ -430,7 +491,15 @@ def cancel_order(order_id: int) -> dict:
 def market_status() -> dict:
     from ..data.market import MARKET_TZ, is_us_market_open
 
-    return {"open": is_us_market_open(), "market_timezone": str(MARKET_TZ)}
+    out = {"open": is_us_market_open(), "market_timezone": str(MARKET_TZ)}
+    # Regime gauge for the header chip. Best-effort: no VIX → chip hidden,
+    # never an error (same degrade contract as every other quote path).
+    try:
+        v = cached_quote("^VIX")
+        out["vix"] = {"level": v.price, "change_pct": v.change_pct}
+    except Exception:
+        out["vix"] = None
+    return out
 
 
 @app.get("/api/settings")
@@ -523,6 +592,13 @@ def history(ticker: str, range: str = "1D") -> dict:
 # --------------------------------------------------------------------------- #
 # Performance (windowed gain/loss + value series for the chart)
 # --------------------------------------------------------------------------- #
+# One reconstruction fans out into ~3 upstream history calls per ticker, so a
+# computed window is cached briefly (and served stale on upstream failure —
+# same degrade contract as quotes/history). Both dashboards poll this.
+_PERF_TTL = 120.0
+_perf_cache: dict[tuple, tuple[float, dict]] = {}
+
+
 @app.get("/api/performance")
 def performance_api(
     portfolio: str,
@@ -567,9 +643,22 @@ def performance_api(
         if (end - start).days > 1100:
             raise HTTPException(400, "Window too large (max ~3 years).")
 
-        report = perf.performance(p, start, end, tz=zone)
-        series = perf.value_series(p, start, end, tz=zone)
-        return {
+        key = (p.name, start.isoformat(), end.isoformat(), str(zone))
+        now = time.monotonic()
+        hit = _perf_cache.get(key)
+        if hit and now - hit[0] < _PERF_TTL:
+            return hit[1]
+        try:
+            report = perf.performance(p, start, end, tz=zone)
+            series = perf.value_series(p, start, end, tz=zone)
+        except MarketDataError:
+            if hit:  # upstream hiccup: a stale window beats a 502
+                return hit[1]
+            raise HTTPException(503, "Market data rate-limited — try again shortly.")
+        # Benchmark closes for beta — best-effort, {} when the index is
+        # rate-limited, so the report itself never depends on it.
+        bench_closes = perf.benchmark_closes(perf.DEFAULT_BENCHMARK, start, end)
+        payload = {
             "portfolio": report.portfolio,
             "start": report.start.isoformat(),
             "end": report.end.isoformat(),
@@ -593,6 +682,123 @@ def performance_api(
                 if t.start_value or t.end_value or t.net_invested
             ],
             "series": series,
+            # Benchmark leg: absolute return is not a verdict on its own.
+            "benchmark": report.benchmark,
+            "benchmark_return_pct": report.benchmark_return_pct,
+            "alpha_pct": report.alpha_pct,
+            "risk": _risk_payload(perf.risk_metrics(series, benchmark=bench_closes)),
+            "monthly": perf.monthly_returns(series),
+            "exposure": _exposure_payload(report),
+        }
+        _perf_cache[key] = (now, payload)
+        return payload
+
+
+def _exposure_payload(report) -> dict:
+    """Where the money sits at the window's end: cash vs invested, and how
+    concentrated the invested part is. A high Sharpe on a book that is 90%
+    cash is a cash statistic, not a stock-picking one."""
+    total = report.end_value
+    held = [(t.ticker, t.end_value) for t in report.by_ticker if t.end_value > 0]
+    invested = sum(v for _, v in held)
+    top = max(held, key=lambda kv: kv[1], default=None)
+    # Herfindahl index of holdings weights: 1.0 = one position, 1/n = equal.
+    hhi = (
+        sum((v / invested) ** 2 for _, v in held) if invested > 0 else None
+    )
+    return {
+        "cash": total - invested,
+        "cash_pct": (total - invested) / total * 100 if total > 0 else None,
+        "invested_pct": invested / total * 100 if total > 0 else None,
+        "positions": len(held),
+        "top_ticker": top[0] if top else None,
+        "top_weight_pct": top[1] / total * 100 if top and total > 0 else None,
+        "concentration": hhi,
+    }
+
+
+def _risk_payload(risk) -> dict:
+    """Serialize RiskMetrics for JSON (all values are plain floats or None)."""
+    return {
+        "days": risk.days,
+        "total_return_pct": risk.total_return_pct,
+        "annualized_return_pct": risk.annualized_return_pct,
+        "volatility_pct": risk.volatility_pct,
+        "sharpe": risk.sharpe,
+        "sortino": risk.sortino,
+        "calmar": risk.calmar,
+        "max_drawdown_pct": risk.max_drawdown_pct,
+        "max_drawdown_value": risk.max_drawdown_value,
+        "peak_date": risk.peak_date,
+        "trough_date": risk.trough_date,
+        "recovery_date": risk.recovery_date,
+        "current_drawdown_pct": risk.current_drawdown_pct,
+        "days_since_peak": risk.days_since_peak,
+        "best_day_pct": risk.best_day_pct,
+        "worst_day_pct": risk.worst_day_pct,
+        "positive_days": risk.positive_days,
+        "negative_days": risk.negative_days,
+        "beta": risk.beta,
+        "correlation": risk.correlation,
+        "benchmark_days": risk.benchmark_days,
+    }
+
+
+@app.get("/api/realized")
+def realized_api(portfolio: str, limit: int = 100) -> dict:
+    """Closed round-trips and their aggregate stats.
+
+    Read-only and derived from the trade ledger, so it needs no market data and
+    cannot be rate-limited. Open like the other portfolio reads.
+    """
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, portfolio)
+        except service.PortfolioError as exc:
+            raise HTTPException(404, str(exc))
+
+        summary = service.realized_summary(p)
+        lots = sorted(summary.lots, key=lambda lot: lot.closed_at, reverse=True)
+        return {
+            "portfolio": p.name,
+            "realized_pnl": summary.realized_pnl,
+            "trade_count": summary.trade_count,
+            "wins": len(summary.wins),
+            "losses": len(summary.losses),
+            "win_rate_pct": summary.win_rate_pct,
+            "gross_profit": summary.gross_profit,
+            "gross_loss": summary.gross_loss,
+            "avg_win": summary.avg_win,
+            "avg_loss": summary.avg_loss,
+            "profit_factor": summary.profit_factor,
+            "avg_holding_days": summary.avg_holding_days,
+            "expectancy": summary.expectancy,
+            "payoff_ratio": summary.payoff_ratio,
+            "largest_win": summary.largest_win,
+            "largest_loss": summary.largest_loss,
+            "max_win_streak": summary.max_win_streak,
+            "max_loss_streak": summary.max_loss_streak,
+            "median_holding_days_wins": summary.median_holding_days_wins,
+            "median_holding_days_losses": summary.median_holding_days_losses,
+            "by_ticker": summary.by_ticker(),
+            "lots": [
+                {
+                    "ticker": lot.ticker,
+                    "quantity": lot.quantity,
+                    "avg_cost": lot.avg_cost,
+                    "price": lot.price,
+                    "fees": lot.fees,
+                    "cost": lot.cost,
+                    "proceeds": lot.proceeds,
+                    "pnl": lot.pnl,
+                    "pnl_pct": lot.pnl_pct,
+                    "holding_days": lot.holding_days,
+                    "opened_at": lot.opened_at.isoformat() if lot.opened_at else None,
+                    "closed_at": lot.closed_at.isoformat(),
+                    "note": lot.note,
+                }
+                for lot in lots[: max(0, limit)]
+            ],
         }
 
 
@@ -675,6 +881,35 @@ def journal_timeline(
         return service.timeline(s, acct, limit=min(limit, 200))
 
 
+@app.get("/api/journal/agents")
+def journal_agents(limit: int = 100) -> dict:
+    """Every AI agent's timeline in one feed, newest first.
+
+    Open to read like the per-agent journal (AI journals exist for
+    observability). ``limit`` caps entries *per agent*, not overall."""
+    from collections import Counter
+
+    from ..db.models import AccountKind
+
+    per_agent = min(max(limit, 1), 200)
+    with get_session() as s:
+        agents = [a for a in service.list_accounts(s) if a.kind is AccountKind.AI]
+        items = service.fleet_timeline(s, agents, limit_per_account=per_agent)
+        counts = Counter(i["account"] for i in items)
+        return {
+            "accounts": [
+                {
+                    "name": a.name,
+                    "kind": a.kind.value,
+                    "portfolios": [p.name for p in service.list_portfolios(s, account=a)],
+                    "entries": counts.get(a.name, 0),
+                }
+                for a in agents
+            ],
+            "items": items,
+        }
+
+
 @app.post("/api/journal")
 def journal_add(
     body: CreateJournalNote, authorization: str | None = Header(None)
@@ -689,14 +924,15 @@ def journal_add(
             e = service.add_journal_entry(s, acct, body.body, title=body.title)
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
-        return {"id": e.id, "at": e.created_at.isoformat()}
+        return {"id": e.id, "at": service._aware(e.created_at).isoformat()}
 
 
 @app.post("/api/journal/summarize")
 def journal_summarize() -> dict:
-    """Run one summarization pass now (the background loop also does this
-    every 5 minutes). Requires ANTHROPIC_API_KEY."""
-    from ..ai.summarizer import summarize_missing
+    """Summarize one batch (up to 10 entries) now, and report how many entries
+    still need a decision so the caller can loop through a backlog with visible
+    progress. Requires ANTHROPIC_API_KEY."""
+    from ..ai.summarizer import remaining_count, summarize_missing
 
     cfg = load_config()
     if not cfg.ai_enabled:
@@ -705,18 +941,52 @@ def journal_summarize() -> dict:
         )
     with get_session() as s:
         done = summarize_missing(s, limit=10, config=cfg)
-    return {"summarized": done}
+        remaining = remaining_count(s)
+    return {"summarized": done, "remaining": remaining}
+
+
+@app.post("/api/analyze")
+def api_analyze(body: AnalyzeRequest) -> dict:
+    """AI analysis + projection for a ticker, returned as markdown. Needs an
+    AI credential (ANTHROPIC_API_KEY or the OAuth token). Educational only."""
+    from ..ai.analyst import AIUnavailableError
+    from ..ai.analyst import analyze as run_analysis
+
+    try:
+        report = run_analysis(
+            body.ticker, horizon=body.horizon, lookback_days=body.lookback_days
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(400, str(exc))
+    except MarketDataError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:  # surface model/data errors readably
+        raise HTTPException(502, f"Analysis failed: {exc}")
+    return {"ticker": body.ticker.upper(), "markdown": report}
 
 
 # --------------------------------------------------------------------------- #
 # AI trader
 # --------------------------------------------------------------------------- #
-def _ai_portfolio(s):
-    acct = service.get_ai_account(s)
-    folios = service.list_portfolios(s, account=acct)
-    if not folios:
-        raise HTTPException(500, "AI account has no portfolio.")
-    return folios[0]
+def _resolve_ai(s, selector: str | None = None):
+    """(account, portfolio) for the named AI fund, or the default AI fund.
+
+    ``selector`` accepts the account name or the portfolio name. Unknown names
+    are 404; a real account that simply is not an AI account is 400 — the
+    distinction matters when a scheduler is misconfigured.
+    """
+    try:
+        acct = service.resolve_ai_account(s, selector)
+    except service.PortfolioError as exc:
+        raise HTTPException(400 if "not an AI account" in str(exc) else 404, str(exc))
+    try:
+        return acct, service.ai_portfolio(s, acct)
+    except service.PortfolioError as exc:
+        raise HTTPException(500, str(exc))
+
+
+def _ai_portfolio(s, selector: str | None = None):
+    return _resolve_ai(s, selector)[1]
 
 
 def _require_account_auth(s, acct, authorization: str | None) -> None:
@@ -734,8 +1004,14 @@ def _require_account_auth(s, acct, authorization: str | None) -> None:
         )
 
 
-def _require_ai_auth(s, authorization: str | None) -> None:
-    _require_account_auth(s, service.get_ai_account(s), authorization)
+def _require_ai_auth(s, authorization: str | None, acct=None) -> None:
+    """Authenticate against the fund being targeted, not 'the' AI account.
+
+    With several AI funds, one fund's token must not authorize a round on
+    another — _require_account_auth compares account ids, so passing the
+    resolved account here is what keeps them isolated.
+    """
+    _require_account_auth(s, acct or service.get_ai_account(s), authorization)
 
 
 @app.post("/api/ai/run")
@@ -745,10 +1021,12 @@ def ai_run(body: AIRunRequest, authorization: str | None = Header(None)) -> dict
     from ..ai.trader import run_ai_trader
 
     with get_session() as s:
-        _require_ai_auth(s, authorization)
-        p = _ai_portfolio(s)
+        acct, p = _resolve_ai(s, body.fund)
+        _require_ai_auth(s, authorization, acct)
         try:
-            return run_ai_trader(s, p, watchlist=body.watchlist)
+            result = run_ai_trader(s, p, watchlist=body.watchlist)
+            _perf_cache.clear()  # the round may have traded
+            return result
         except AIUnavailableError as exc:
             raise HTTPException(400, str(exc))
         except Exception as exc:  # surface model/data errors readably
@@ -757,15 +1035,43 @@ def ai_run(body: AIRunRequest, authorization: str | None = Header(None)) -> dict
 
 @app.get("/api/ai/status")
 def ai_status() -> dict:
-    """Auto-trading scheduler state."""
+    """Auto-trading scheduler state (built-in loop only)."""
     return _ai_status
 
 
-@app.get("/api/ai/trades")
-def ai_trades(limit: int = 20) -> list[dict]:
-    """The AI fund's recent trades, with rationale (open — observability)."""
+@app.get("/api/ai/funds")
+def ai_funds() -> list[dict]:
+    """Every AI fund and the name a scheduler should pass as ``fund``.
+
+    Open, like the other AI observability reads. ``is_default`` marks the fund
+    used when a caller omits the selector.
+    """
     with get_session() as s:
-        p = _ai_portfolio(s)
+        accounts = service.list_ai_accounts(s)
+        default_id = accounts[0].id if accounts else None
+        out = []
+        for acct in accounts:
+            folios = service.list_portfolios(s, account=acct)
+            out.append(
+                {
+                    "account": acct.name,
+                    "portfolio": folios[0].name if folios else None,
+                    "is_default": acct.id == default_id,
+                    "token_required": bool(acct.api_token_hash),
+                    "trades": len(folios[0].trades) if folios else 0,
+                }
+            )
+        return out
+
+
+@app.get("/api/ai/trades")
+def ai_trades(limit: int = 20, fund: str | None = None) -> list[dict]:
+    """An AI fund's recent trades, with rationale (open — observability).
+
+    ``fund`` selects by account or portfolio name; omitted → the default fund.
+    """
+    with get_session() as s:
+        p = _ai_portfolio(s, fund)
         trades = sorted(p.trades, key=lambda t: t.executed_at, reverse=True)[:limit]
         return [
             {
@@ -774,7 +1080,7 @@ def ai_trades(limit: int = 20) -> list[dict]:
                 "quantity": t.quantity,
                 "price": t.price,
                 "note": t.note,
-                "executed_at": t.executed_at.isoformat(),
+                "executed_at": service._aware(t.executed_at).isoformat(),
             }
             for t in trades
         ]
