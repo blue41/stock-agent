@@ -15,13 +15,18 @@ try:  # optional; the app works without python-dotenv installed
 except Exception:  # pragma: no cover - best effort
     pass
 
-# Most capable current Claude model (Opus 4.8).
-DEFAULT_MODEL = "claude-opus-4-8"
+# Default Claude model for all AI features (override via STOCK_AGENT_MODEL).
+DEFAULT_MODEL = "claude-sonnet-5"
 
 
 @dataclass(frozen=True)
 class Config:
     anthropic_api_key: str | None
+    # Claude Code OAuth token (`claude setup-token`), subscription-scoped.
+    # Alternative to anthropic_api_key, gated by use_oauth_token (off by
+    # default — see CLAUDE.md before enabling).
+    anthropic_oauth_token: str | None
+    use_oauth_token: bool
     model: str
     db_path: Path
     # Auto-trade cadence in minutes, e.g. (30, 60) → run every 30–60 min
@@ -44,7 +49,9 @@ class Config:
 
     @property
     def ai_enabled(self) -> bool:
-        return bool(self.anthropic_api_key)
+        return bool(self.anthropic_api_key) or bool(
+            self.use_oauth_token and self.anthropic_oauth_token
+        )
 
     @property
     def tzinfo(self) -> tzinfo:
@@ -81,6 +88,8 @@ def _parse_interval(raw: str) -> tuple[int, int] | None:
 def load_config() -> Config:
     return Config(
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
+        anthropic_oauth_token=os.getenv("CLAUDE_CODE_OAUTH_TOKEN") or None,
+        use_oauth_token=os.getenv("STOCK_AGENT_USE_OAUTH_TOKEN", "0") in ("1", "true", "yes"),
         model=os.getenv("STOCK_AGENT_MODEL", DEFAULT_MODEL),
         db_path=Path(os.getenv("STOCK_AGENT_DB", "./stock_agent.db")).expanduser(),
         ai_interval_min=_parse_interval(os.getenv("STOCK_AGENT_AI_INTERVAL", "")),

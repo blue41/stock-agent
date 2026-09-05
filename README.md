@@ -29,7 +29,8 @@ without a key.
 uvicorn stock_agent.web.app:app --port 8642
 ```
 
-Then open http://localhost:8642 — live price charts (intraday to 1Y, crosshair
+Then open http://localhost:8642 for the fleet stats homepage; the per-account
+dashboard lives at http://localhost:8642/dashboard — live price charts (intraday to 1Y, crosshair
 tooltip), one-click paper trading, live position P/L, account switching, the AI
 trader panel, and the per-account journal. Light/dark follows your system.
 

@@ -20,6 +20,8 @@ import os
 import time
 from datetime import datetime, timezone
 
+from .market import _as_float
+
 log = logging.getLogger("stock_agent.stream")
 
 
@@ -27,16 +29,19 @@ log = logging.getLogger("stock_agent.stream")
 # Message normalization (pure functions — unit tested)
 # --------------------------------------------------------------------------- #
 def normalize_yahoo(msg: dict) -> dict | None:
-    """Yahoo streamer message → tick dict (or None if not a price message)."""
+    """Yahoo streamer message → tick dict (or None if not a price message).
+
+    Prices go through _as_float: a NaN (Yahoo rate-limiting) must become "no
+    tick", not an unserializable tick that breaks the client's JSON.parse.
+    """
     ticker = msg.get("id")
-    price = msg.get("price")
+    price = _as_float(msg.get("price"))
     if not ticker or price is None:
         return None
-    change_pct = msg.get("change_percent", msg.get("changePercent"))
     return {
         "ticker": str(ticker).upper(),
-        "price": float(price),
-        "change_pct": float(change_pct) if change_pct is not None else None,
+        "price": price,
+        "change_pct": _as_float(msg.get("change_percent", msg.get("changePercent"))),
         "at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -48,12 +53,12 @@ def normalize_finnhub(payload: dict) -> list[dict]:
     now = datetime.now(timezone.utc).isoformat()
     out = []
     for d in payload.get("data", []):
-        symbol, price = d.get("s"), d.get("p")
+        symbol, price = d.get("s"), _as_float(d.get("p"))  # non-finite → skip
         if symbol and price is not None:
             out.append(
                 {
                     "ticker": str(symbol).upper(),
-                    "price": float(price),
+                    "price": price,
                     "change_pct": None,
                     "at": now,
                 }
