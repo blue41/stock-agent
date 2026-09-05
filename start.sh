@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the stock-agent dashboard: ./start.sh   (then open http://localhost:8642)
+# Start the stock-agent web app: ./start.sh   (stats at http://localhost:8642, dashboard at /dashboard)
 cd "$(dirname "$0")"
 if [ ! -d .venv ]; then
   echo "First run: creating virtualenv and installing…"

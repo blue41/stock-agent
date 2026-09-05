@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from ..config import Config, load_config
 from ..data.market import MarketDataError, get_quote
-from ..db.models import Portfolio, TradeSide
+from ..db.models import PendingOrder, Portfolio, TradeSide
 from ..portfolio import service
 from .analyst import AIUnavailableError, build_snapshot
 
@@ -111,6 +111,7 @@ class ExecutedDecision:
     executed: bool
     price: float | None = None
     error: str | None = None
+    queued: bool = False  # market closed → waiting in the order queue
 
 
 def _brightdata_headlines(tickers: list[str]) -> str | None:
@@ -160,10 +161,33 @@ def _brightdata_headlines(tickers: list[str]) -> str | None:
     return "Recent headlines (Bright Data):\n" + "\n".join(lines) if lines else None
 
 
+def _market_context() -> str | None:
+    """One line of regime context (VIX level + SPY day move) for the decision
+    prompt. Best-effort: any failure → None and the round proceeds without it."""
+    parts = []
+    try:
+        v = get_quote("^VIX")
+        chg = f" ({v.change_pct:+.1f}% today)" if v.change_pct is not None else ""
+        parts.append(f"VIX {v.price:.1f}{chg}")
+    except Exception:
+        pass
+    try:
+        s = get_quote("SPY")
+        if s.change_pct is not None:
+            parts.append(f"SPY {s.change_pct:+.2f}% today")
+    except Exception:
+        pass
+    return ("Market context: " + " · ".join(parts)) if parts else None
+
+
 def _fund_prompt(portfolio: Portfolio, watchlist: list[str]) -> str:
     cash = service.cash_balance(portfolio)
     positions = service.positions(portfolio)
-    lines = [f"Available cash: {cash:,.2f} USD", "", "Current positions:"]
+    lines = [f"Available cash: {cash:,.2f} USD"]
+    ctx = _market_context()
+    if ctx:
+        lines.append(ctx)
+    lines += ["", "Current positions:"]
     if not positions:
         lines.append("  (none)")
     held = []
@@ -253,12 +277,18 @@ def run_ai_trader(
             continue
         try:
             side = TradeSide(action)
-            trade = service.execute_trade(
-                session, portfolio, ticker, side, qty, note=rationale
-            )
-            results.append(
-                ExecutedDecision(action, ticker, qty, rationale, True, price=trade.price)
-            )
+            # Same path as human trades: market open → immediate fill at the
+            # live quote; closed → queue for the open (never fill at a stale
+            # last-close price).
+            res = service.place_order(session, portfolio, ticker, side, qty, note=rationale)
+            if isinstance(res, PendingOrder):
+                results.append(
+                    ExecutedDecision(action, ticker, qty, rationale, False, queued=True)
+                )
+            else:
+                results.append(
+                    ExecutedDecision(action, ticker, qty, rationale, True, price=res.price)
+                )
         except (service.PortfolioError, MarketDataError, ValueError) as exc:
             # The model's plan can be stale vs. live prices — record, don't crash.
             results.append(
@@ -281,13 +311,17 @@ def _journal_round(session: Session, portfolio: Portfolio, result: dict) -> None
     if account is None:
         return
     executed = sum(1 for d in result["decisions"] if d["executed"])
+    queued = sum(1 for d in result["decisions"] if d.get("queued"))
     lines = [result.get("summary") or "(no summary)"]
     if result["decisions"]:
         lines.append("")
         for d in result["decisions"]:
-            mark = "✓" if d["executed"] else ("✗" if d.get("error") else "·")
+            mark = "✓" if d["executed"] else "✗" if d.get("error") else "⏳" if d.get("queued") else "·"
             px = f" @ {d['price']:,.2f}" if d.get("price") else ""
-            err = f"  [rejected: {d['error']}]" if d.get("error") else ""
+            err = (
+                f"  [rejected: {d['error']}]" if d.get("error")
+                else "  [queued for the open]" if d.get("queued") else ""
+            )
             qty = f" {d['quantity']:g}" if d["quantity"] else ""
             lines.append(f"{mark} {d['action']}{qty} {d['ticker']}{px} — {d['rationale']}{err}")
     if result.get("research"):
@@ -297,6 +331,7 @@ def _journal_round(session: Session, portfolio: Portfolio, result: dict) -> None
         account,
         "\n".join(lines),
         kind="ai_round",
-        title=f"AI trading round — {executed} trade(s) executed",
+        title=f"AI trading round — {executed} trade(s) executed"
+        + (f", {queued} queued" if queued else ""),
         payload=result,
     )

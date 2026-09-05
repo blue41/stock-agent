@@ -293,8 +293,11 @@ def ai_run(
     watchlist: str = typer.Option(
         None, help="Comma-separated tickers to consider (default: built-in list)."
     ),
+    fund: str = typer.Option(
+        None, "--fund", help="AI account or portfolio name (default: the original AI fund)."
+    ),
 ):
-    """Run one AI trading round on the AI Trader's own fund (for schedulers).
+    """Run one AI trading round on an AI fund (for schedulers).
 
     Designed for cron / scheduled routines: no server needed, exits 0 on a
     completed round (even if the AI decided to hold everything).
@@ -306,13 +309,18 @@ def ai_run(
     init_engine()
     with get_session() as s:
         service.ensure_base_accounts(s)
-        ai_acct = service.get_ai_account(s)
-        fund = service.list_portfolios(s, account=ai_acct)[0]
+        try:
+            ai_acct = service.resolve_ai_account(s, fund)
+            target = service.ai_portfolio(s, ai_acct)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        console.print(f"[dim]Fund: {target.name} ({ai_acct.name})[/dim]")
         try:
             with console.status("AI is reviewing the market…"):
                 result = run_ai_trader(
                     s,
-                    fund,
+                    target,
                     watchlist=watchlist.split(",") if watchlist else None,
                 )
         except (AIUnavailableError, MarketDataError) as exc:
@@ -320,14 +328,48 @@ def ai_run(
             raise typer.Exit(1)
 
     executed = [d for d in result["decisions"] if d["executed"]]
-    console.print(f"[bold]AI round complete[/bold] — {len(executed)} trade(s) executed.")
+    queued = [d for d in result["decisions"] if d.get("queued")]
+    line = f"[bold]AI round complete[/bold] — {len(executed)} trade(s) executed"
+    if queued:
+        line += f", {len(queued)} queued for the open"
+    console.print(line + ".")
     if result.get("summary"):
         console.print(f"  {result['summary']}")
     for d in result["decisions"]:
-        mark = "[green]✓[/green]" if d["executed"] else "[dim]·[/dim]"
+        mark = (
+            "[green]✓[/green]" if d["executed"]
+            else "[yellow]⏳[/yellow]" if d.get("queued") else "[dim]·[/dim]"
+        )
         px = f" @ {_money(d['price'])}" if d.get("price") else ""
         err = f" [red]({d['error']})[/red]" if d.get("error") else ""
         console.print(f"  {mark} {d['action']} {d['quantity']:g} {d['ticker']}{px} — {d['rationale']}{err}")
+
+
+@app.command("ai-funds")
+def ai_funds():
+    """List the AI funds and the name to pass as --fund / "fund" in the API."""
+    init_engine()
+    with get_session() as s:
+        accounts = service.list_ai_accounts(s)
+        if not accounts:
+            console.print("[dim]No AI accounts exist.[/dim]")
+            return
+        table = Table(title="AI funds")
+        table.add_column("Account", style="bold")
+        table.add_column("Portfolio")
+        table.add_column("Default", justify="center")
+        table.add_column("Token", justify="center")
+        table.add_column("Trades", justify="right")
+        for i, acct in enumerate(accounts):
+            folios = service.list_portfolios(s, account=acct)
+            table.add_row(
+                acct.name,
+                folios[0].name if folios else "[red]none[/red]",
+                "✓" if i == 0 else "",
+                "✓" if acct.api_token_hash else "[dim]open[/dim]",
+                str(len(folios[0].trades)) if folios else "—",
+            )
+        console.print(table)
 
 
 # --------------------------------------------------------------------------- #
@@ -474,6 +516,12 @@ def performance(
     tz: str = typer.Option(
         None, "--tz", help="Timezone for day boundaries (default: STOCK_AGENT_TZ)."
     ),
+    benchmark: str = typer.Option(
+        perf.DEFAULT_BENCHMARK, "--benchmark", help="Index to measure against ('none' to skip)."
+    ),
+    risk: bool = typer.Option(
+        False, "--risk", help="Also compute drawdown/Sharpe (extra history fetches)."
+    ),
 ):
     """Gain/loss over a custom date window, overall and per ticker."""
     from .config import load_config, resolve_tz
@@ -493,8 +541,9 @@ def performance(
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
 
+        bench = None if benchmark.lower() in ("none", "") else benchmark.upper()
         with console.status("Reconstructing historical value…"):
-            report = perf.performance(p, start, end, tz=zone)
+            report = perf.performance(p, start, end, tz=zone, benchmark=bench)
 
         color = "green" if report.total_gain >= 0 else "red"
         console.print(
@@ -507,6 +556,76 @@ def performance(
             f"  Gain/loss: [{color}]{_money(report.total_gain)} "
             f"({_pct(report.total_gain_pct)})[/{color}]"
         )
+        if report.benchmark_return_pct is not None:
+            alpha = report.alpha_pct
+            acolor = "green" if (alpha or 0) >= 0 else "red"
+            console.print(
+                f"  vs {report.benchmark}: {_pct(report.benchmark_return_pct)}"
+                + (
+                    f"   alpha [{acolor}]{alpha:+.2f} pts[/{acolor}]"
+                    if alpha is not None
+                    else ""
+                )
+            )
+        elif bench:
+            console.print(f"  vs {bench}: [dim]unavailable[/dim]")
+
+        if risk:
+            with console.status("Computing risk metrics…"):
+                closes = perf.benchmark_closes(bench, start, end) if bench else {}
+                metrics = perf.risk_metrics(
+                    perf.value_series(p, start, end, tz=zone), benchmark=closes
+                )
+            # Drawdown and volatility are magnitudes — _pct's leading '+' would
+            # read as a gain, so format them plainly.
+            def _mag(x: float | None) -> str:
+                return "n/a" if x is None else f"{x:.2f}%"
+
+            console.print(
+                f"  Risk ({metrics.days} weekdays): "
+                f"max drawdown [red]-{_mag(metrics.max_drawdown_pct)}[/red]"
+                + (
+                    f" ({metrics.peak_date} → {metrics.trough_date})"
+                    if metrics.peak_date
+                    else ""
+                )
+            )
+            sharpe = "n/a" if metrics.sharpe is None else f"{metrics.sharpe:.2f}"
+            sortino = "n/a" if metrics.sortino is None else f"{metrics.sortino:.2f}"
+            console.print(
+                f"    Volatility (ann.) {_mag(metrics.volatility_pct)}   "
+                f"Sharpe {sharpe}   Sortino {sortino}"
+            )
+            console.print(
+                f"    Best day {_pct(metrics.best_day_pct)}   "
+                f"Worst day {_pct(metrics.worst_day_pct)}   "
+                f"Up/down {metrics.positive_days}/{metrics.negative_days}"
+            )
+            if metrics.current_drawdown_pct is not None:
+                if metrics.recovery_date:
+                    state = f"recovered {metrics.recovery_date}"
+                elif metrics.peak_date:
+                    state = "still underwater"
+                else:
+                    state = "no drawdown yet"
+                console.print(
+                    f"    Now {_mag(metrics.current_drawdown_pct)} below the high "
+                    f"({metrics.days_since_peak} weekday(s) ago)   max DD {state}"
+                )
+            calmar = "n/a" if metrics.calmar is None else f"{metrics.calmar:.2f}"
+            ann = (
+                "n/a" if metrics.annualized_return_pct is None
+                else _pct(metrics.annualized_return_pct)
+            )
+            beta = (
+                f"{metrics.beta:.2f} (corr {metrics.correlation:.2f}, "
+                f"{metrics.benchmark_days} days)"
+                if metrics.beta is not None and metrics.correlation is not None
+                else "n/a"
+            )
+            console.print(
+                f"    Annualized {ann}   Calmar {calmar}   Beta vs {bench or 'n/a'} {beta}"
+            )
 
         contributing = [t for t in report.by_ticker if t.start_value or t.end_value or t.net_invested]
         if contributing:
@@ -526,6 +645,96 @@ def performance(
                     f"[{c}]{_money(t.gain)} ({_pct(t.gain_pct)})[/{c}]",
                 )
             console.print(table)
+
+
+@app.command()
+def realized(
+    portfolio: str,
+    limit: int = typer.Option(20, "--limit", help="How many closed trades to list."),
+):
+    """Closed round-trips and their aggregate stats (no market data needed)."""
+    init_engine()
+    with get_session() as s:
+        try:
+            p = service.get_portfolio(s, portfolio)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+
+        summary = service.realized_summary(p)
+        if not summary.lots:
+            console.print(f"[dim]No closed trades yet in '{p.name}'.[/dim]")
+            return
+
+        color = "green" if summary.realized_pnl >= 0 else "red"
+        console.print(f"[bold]{p.name}[/bold]  realized P/L")
+        console.print(
+            f"  Total: [{color}]{_money(summary.realized_pnl)}[/{color}] "
+            f"over {summary.trade_count} closed trade(s)"
+        )
+        rate = (
+            f"{summary.win_rate_pct:.1f}%" if summary.win_rate_pct is not None else "n/a"
+        )
+        console.print(
+            f"  Win rate: {rate} ({len(summary.wins)}W / {len(summary.losses)}L)"
+        )
+        console.print(
+            f"  Avg win {_money(summary.avg_win) if summary.avg_win else 'n/a'}   "
+            f"Avg loss {_money(summary.avg_loss) if summary.avg_loss else 'n/a'}   "
+            f"Profit factor "
+            + (
+                format(summary.profit_factor, ".2f")
+                if summary.profit_factor is not None
+                else "n/a"
+            )
+        )
+        exp = _money(summary.expectancy) if summary.expectancy is not None else "n/a"
+        payoff = (
+            f"{summary.payoff_ratio:.2f}" if summary.payoff_ratio is not None else "n/a"
+        )
+        console.print(
+            f"  Expectancy {exp}/trade   Payoff {payoff}   "
+            f"Streaks {summary.max_win_streak}W / {summary.max_loss_streak}L"
+        )
+        if summary.avg_holding_days is not None:
+            mw, ml = summary.median_holding_days_wins, summary.median_holding_days_losses
+            console.print(
+                f"  Avg holding period: {summary.avg_holding_days:.1f} days"
+                + (f"   (median winners {mw:.1f}d" if mw is not None else "")
+                + (f" · losers {ml:.1f}d)" if mw is not None and ml is not None
+                   else (")" if mw is not None else ""))
+            )
+
+        table = Table(title="Closed trades (most recent first)")
+        table.add_column("Closed", style="dim")
+        table.add_column("Ticker", style="bold")
+        table.add_column("Qty", justify="right")
+        table.add_column("Cost", justify="right")
+        table.add_column("Sold", justify="right")
+        table.add_column("Held", justify="right")
+        table.add_column("P/L", justify="right")
+        for lot in sorted(summary.lots, key=lambda x: x.closed_at, reverse=True)[:limit]:
+            c = "green" if lot.pnl >= 0 else "red"
+            table.add_row(
+                lot.closed_at.strftime("%Y-%m-%d"),
+                lot.ticker,
+                f"{lot.quantity:g}",
+                _money(lot.avg_cost),
+                _money(lot.price),
+                f"{lot.holding_days:.0f}d" if lot.holding_days is not None else "—",
+                f"[{c}]{_money(lot.pnl)} ({_pct(lot.pnl_pct)})[/{c}]",
+            )
+        console.print(table)
+
+        by_ticker = summary.by_ticker()
+        if len(by_ticker) > 1:
+            bt = Table(title="Realized by ticker")
+            bt.add_column("Ticker", style="bold")
+            bt.add_column("Realized P/L", justify="right")
+            for ticker, pnl in by_ticker.items():
+                c = "green" if pnl >= 0 else "red"
+                bt.add_row(ticker, f"[{c}]{_money(pnl)}[/{c}]")
+            console.print(bt)
 
 
 def _parse_date(value: str) -> date:

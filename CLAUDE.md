@@ -15,7 +15,7 @@ real orders, and AI output is educational, not advice.
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"   # setup
 .venv/bin/pytest                                             # all tests
 .venv/bin/pytest tests/test_portfolio.py::test_name          # one test
-./start.sh                                                   # dashboard → http://localhost:8642
+./start.sh                                                   # stats home → http://localhost:8642 · dashboard → /dashboard
 .venv/bin/stock-agent --help                                 # CLI (Typer)
 ```
 
@@ -75,8 +75,8 @@ web/app.py (FastAPI + background loops)   cli.py (Typer)
 - **Orders route through `service.place_order`**: market open → immediate
   `execute_trade` at the live quote; closed → `PendingOrder` (soft checks at
   queue time, authoritative validation at fill). A 30s loop in `web/app.py`
-  fills the queue at the open. CLI `buy`/`sell` and `POST /api/trade` both use
-  this path; only explicit-price trades bypass it.
+  fills the queue at the open. CLI `buy`/`sell`, `POST /api/trade`, and the
+  AI trader all use this path; only explicit-price trades bypass it.
 - **The journal is the audit surface.** `journal_entries` holds notes,
   `ai_round` records, and `activity` events (written best-effort by
   `service._log` on mutations); trades are **merged in at read time** by
@@ -89,13 +89,15 @@ web/app.py (FastAPI + background loops)   cli.py (Typer)
 Accounts have no passwords. An account with an issued token (SHA-256 stored,
 plaintext shown once by `stock-agent token issue`) requires
 `Authorization: Bearer sa_…` for: its journal reads+writes (human accounts),
-journal *writes* and `/api/ai/run` (AI account). AI journal/trade-log *reads*
-are intentionally open (observability). No token issued → endpoints stay open
-for local use. The CLI bypasses HTTP auth entirely (trusted local DB access).
+journal *writes* and `/api/ai/run` (AI account), and — any kind —
+`POST /api/trade` / order cancellation on its portfolios. AI
+journal/trade-log *reads* are intentionally open (observability). No token
+issued → endpoints stay open for local use. The CLI bypasses HTTP auth
+entirely (trusted local DB access).
 
 ### AI integration rules
 
-- All Claude calls use `config.model` (default `claude-opus-4-8`), streaming
+- All Claude calls use `config.model` (default `claude-sonnet-5`), streaming
   with `stream.get_final_message()`, adaptive thinking, and structured outputs
   (`output_config` json_schema) where a machine-readable result is needed
   (trader decisions, journal digests).
@@ -113,8 +115,11 @@ for local use. The CLI bypasses HTTP auth entirely (trusted local DB access).
 
 ### Frontend
 
-One file: `web/static/index.html` — vanilla JS + hand-drawn SVG charts, no
-build step, served with `Cache-Control: no-cache`. Conventions: all dynamic
+Three pages under `web/static/`: `stats.html` (homepage, `/`), `index.html`
+(the per-account dashboard, `/dashboard`; `/stats` 308-redirects to `/`), and
+`journals.html` (`/journals`). Each header's `stock-agent` brand links back to
+`/`. Vanilla JS + hand-drawn SVG charts, no build step, served with
+`Cache-Control: no-cache`. Conventions: all dynamic
 strings (account names, model output) go through `textContent`, never
 innerHTML; both charts render via the shared `renderLineChart` (crosshair
 tooltip included); `state.detail` is updated by 3s REST polling *and* WS ticks
@@ -129,3 +134,20 @@ built-in auto-trade) · `STOCK_AGENT_AI_MARKET_HOURS_ONLY` ·
 `STOCK_AGENT_AI_PANEL` · `FINNHUB_API_KEY` (real-time US quotes + stream) ·
 `BRIGHTDATA_API_TOKEN`/`BRIGHTDATA_SERP_ZONE` (extra news source — unverified
 against a live token).
+
+`CLAUDE_CODE_OAUTH_TOKEN` / `STOCK_AGENT_USE_OAUTH_TOKEN` — alternate auth for
+`ai/client.py:build_client`, using a Claude Code subscription OAuth token
+(`claude setup-token`) instead of `ANTHROPIC_API_KEY`. Covers the analyst
+(`ai/analyst.py`) and journal summarizer (`ai/summarizer.py`) only — the AI
+trader (`ai/trader.py`) always uses `ANTHROPIC_API_KEY` directly, since its
+trade decisions are driven by an external client. **Off by default**
+(`STOCK_AGENT_USE_OAUTH_TOKEN` must be `1`/`true`/`yes`). Consider whether your
+Claude subscription terms permit programmatic use before enabling.
+
+- **OAuth requires the Claude Code identity system block.** The Messages API
+  only accepts an OAuth token when the *first* `system` block is exactly
+  `"You are Claude Code, Anthropic's official CLI for Claude."`; without it the
+  request fails with a spurious `429 rate_limit_error` (and no ratelimit
+  headers). `ai/client.py:system_prompt()` prepends that block on the OAuth
+  path and keeps the caller's real prompt as a second block — always build the
+  `system=` value through it, never pass a bare string when OAuth may be on.

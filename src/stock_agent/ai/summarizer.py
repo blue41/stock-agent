@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import Config, load_config
 from ..db.models import JournalEntry
+from .client import build_client, system_prompt
 
 log = logging.getLogger("stock_agent.summarizer")
 
@@ -50,14 +51,12 @@ SYSTEM = (
 def summarize_text(title: str | None, body: str, config: Config | None = None) -> dict:
     """One entry → {"sentence": ..., "points": [...]} via Claude."""
     config = config or load_config()
-    from anthropic import Anthropic
-
-    client = Anthropic(api_key=config.anthropic_api_key)
+    client = build_client(config)
     content = (f"Title: {title}\n\n" if title else "") + body
     with client.messages.stream(
         model=config.model,
         max_tokens=2000,
-        system=SYSTEM,
+        system=system_prompt(SYSTEM, config),
         output_config={"format": {"type": "json_schema", "schema": SUMMARY_SCHEMA}},
         messages=[{"role": "user", "content": f"Summarize this journal entry:\n\n{content[:6000]}"}],
     ) as stream:
@@ -82,6 +81,21 @@ def candidates(session: Session, limit: int = 10) -> list[JournalEntry]:
             .order_by(JournalEntry.created_at.desc())
             .limit(limit)
         )
+    )
+
+
+def remaining_count(session: Session) -> int:
+    """How many entries still need a summarization decision."""
+    return int(
+        session.scalar(
+            select(func.count())
+            .select_from(JournalEntry)
+            .where(
+                JournalEntry.summary.is_(None),
+                JournalEntry.kind.in_(SUMMARIZABLE_KINDS),
+            )
+        )
+        or 0
     )
 
 

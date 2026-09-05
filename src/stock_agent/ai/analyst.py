@@ -12,6 +12,7 @@ from datetime import date, timedelta
 
 from ..config import Config, load_config
 from ..data.market import get_fundamentals, get_history, get_quote
+from .client import build_client, system_prompt
 
 SYSTEM_PROMPT = (
     "You are a markets research assistant. You analyze real price data and "
@@ -49,7 +50,7 @@ class MarketSnapshot:
             f"Current price: {fmt(self.price)} {self.currency or ''}\n"
             f"1-day change: {fmt(self.change_pct, '%')}\n"
             f"Return over last {self.period_days} days: {fmt(self.period_return_pct, '%')}\n"
-            f"~52-week high / low: {fmt(self.high_52w)} / {fmt(self.low_52w)}\n"
+            f"High / low over last {self.period_days} days: {fmt(self.high_52w)} / {fmt(self.low_52w)}\n"
             f"Annualized volatility: {fmt(self.volatility_pct, '%')}\n"
         )
         f = self.fundamentals or {}
@@ -114,7 +115,7 @@ def analyze(
         )
 
     try:
-        from anthropic import Anthropic
+        import anthropic  # noqa: F401
     except ImportError as exc:  # pragma: no cover
         raise AIUnavailableError("anthropic SDK not installed. Run: pip install -e .") from exc
 
@@ -131,14 +132,14 @@ def analyze(
         f"Be concise and explicitly flag the uncertainty. Do not tell me to buy or sell."
     )
 
-    client = Anthropic(api_key=config.anthropic_api_key)
+    client = build_client(config)
     # Stream (avoids HTTP timeouts on long generations) and let the model use
     # adaptive thinking for the projection reasoning.
     with client.messages.stream(
         model=config.model,
         max_tokens=16000,
         thinking={"type": "adaptive"},
-        system=SYSTEM_PROMPT,
+        system=system_prompt(SYSTEM_PROMPT, config),
         messages=[{"role": "user", "content": user_prompt}],
     ) as stream:
         message = stream.get_final_message()
