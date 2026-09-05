@@ -82,7 +82,9 @@ def _finnhub_quote(ticker: str) -> Quote | None:
     import urllib.request
 
     token = os.getenv("FINNHUB_API_KEY")
-    if not token or "." in ticker:  # suffix (SHOP.TO, 7203.T…) = not US
+    # Skip non-US suffixed symbols (SHOP.TO, 7203.T…) and indices (^VIX,
+    # ^GSPC…) — Finnhub's quote endpoint serves neither; don't waste the call.
+    if not token or "." in ticker or ticker.startswith("^"):
         return None
     url = (
         "https://finnhub.io/api/v1/quote?symbol="
@@ -91,7 +93,10 @@ def _finnhub_quote(ticker: str) -> Quote | None:
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
             d = json.load(r)
-        price, prev = d.get("c"), d.get("pc")
+        # _as_float: json.load parses a bare NaN into float("nan"), which is
+        # truthy — without this it would pass the check below and poison the
+        # quote cache (REST responses reject NaN with a 500).
+        price, prev = _as_float(d.get("c")), _as_float(d.get("pc"))
         if not price:  # Finnhub returns 0 for unknown symbols
             return None
         name, currency = _name_cache.get(ticker, (None, None))
@@ -105,10 +110,10 @@ def _finnhub_quote(ticker: str) -> Quote | None:
             _name_cache[ticker] = (name, currency)
         return Quote(
             ticker=ticker,
-            price=float(price),
+            price=price,
             currency=currency or "USD",
             name=name,
-            previous_close=float(prev) if prev else None,
+            previous_close=prev if prev else None,
             as_of=None,
         )
     except Exception:

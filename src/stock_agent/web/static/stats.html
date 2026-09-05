@@ -1,0 +1,1180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stock-agent — stats</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- media=print + onload swap: the font CSS must never block first paint -->
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<style>
+  :root {
+    --bg: #0a0c0f; --panel: #0e1115; --panel-2: #0c0f12;
+    --line: #1a1f25; --line-2: #14181d; --line-3: #232a31; --grid: #171c22;
+    --ink: #e8eaed; --ink-hi: #f3f5f7; --ink-2: #8a929b; --ink-3: #6c757e;
+    --ink-4: #545c65; --ink-5: #454d56; --ink-6: #3d454e;
+    --up: #5fd39a; --up-dim: #3f8c68; --down: #e8705f; --down-dim: #8c4a3f;
+    --gold: #c9a86a; --gold-hi: #e2c894; --blue: #7fa8d6;
+    --sans: 'IBM Plex Sans', system-ui, sans-serif;
+    --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { background: var(--bg); }
+  body { font: 14px/1.5 var(--sans); color: var(--ink); padding-bottom: 96px; }
+  a { color: var(--gold); text-decoration: none; }
+  a:hover { color: var(--gold-hi); }
+  ::selection { background: var(--gold); color: var(--bg); }
+  button { font-family: var(--sans); }
+
+  @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes growY { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+  @keyframes growX { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: 1ms !important; animation-delay: 0ms !important; } }
+  /* After first paint of a view, data refreshes re-render without replaying
+     entry animations — replays read as lag. renderAll() manages this class. */
+  body.settled * { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+
+  header.top {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; gap: 24px;
+    padding: 0 40px; height: 60px;
+    background: rgba(10,12,15,0.86); backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; color: inherit; }
+  .brand:hover .name { color: var(--gold); }
+  .brand .name { font-family: var(--mono); font-size: 14px; font-weight: 500; }
+  .brand .sub { font-size: 11px; color: var(--ink-4); }
+  header.top nav { display: flex; gap: 22px; font-size: 12.5px; }
+  header.top nav a { color: var(--ink-2); }
+  header.top nav a:hover { color: var(--ink); }
+  header.top nav a.here { color: var(--ink); border-bottom: 1px solid var(--gold); padding-bottom: 3px; }
+  .spacer { flex: 1; }
+  #asOf { font-size: 11.5px; color: var(--ink-4); font-family: var(--mono); white-space: nowrap; }
+
+  .seg { display: flex; gap: 1px; border: 1px solid #1e242a; border-radius: 2px; overflow: hidden; flex: none; }
+  .seg button { padding: 6px 14px; border: 0; background: var(--panel-2); color: var(--ink-3); font-size: 11.5px; cursor: pointer; }
+  .seg button.on { background: #1e242a; color: var(--ink); }
+
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 0 40px; }
+  .sp { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 28px; align-items: start; }
+  .rule { border-top: 1px solid #161a1f; }
+  .eyebrow { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-4); }
+  h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .h2sub { font-size: 11.5px; color: var(--ink-4); }
+  .card { border: 1px solid var(--line); border-radius: 3px; background: var(--panel); }
+
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin-top: 20px; background: var(--line); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .kpi { background: var(--panel); padding: 22px 22px 20px; animation: fadeUp 560ms both; }
+  .kpi .v { font-family: var(--mono); font-weight: 300; font-size: 40px; line-height: 1; letter-spacing: -0.03em; margin-top: 14px; }
+  .kpi .s { font-size: 11.5px; color: var(--ink-4); margin-top: 9px; line-height: 1.5; }
+
+  .idxgrid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; margin-top: 22px; background: var(--line); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .idx { background: var(--panel); padding: 18px 18px 14px; animation: fadeUp 500ms both; }
+  .idx .lvl { font-family: var(--mono); font-weight: 300; font-size: 24px; line-height: 1; letter-spacing: -0.02em; margin-top: 12px; }
+  .idx .nm { font-size: 10.5px; color: var(--ink-4); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .idx .foot { display: flex; justify-content: space-between; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--grid); font-size: 10px; color: var(--ink-5); }
+
+  .secrow { display: grid; grid-template-columns: 128px minmax(0, 1fr) 70px; align-items: center; gap: 14px; padding: 7px 0; }
+  .secrow .nm { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .secrow .track { position: relative; height: 14px; }
+  .secrow .mid { position: absolute; left: 50%; top: -2px; width: 1px; height: 18px; background: #2c343c; }
+  .secrow .bar { position: absolute; top: 3px; height: 8px; border-radius: 1px; transform: scaleX(0); animation: growX 640ms cubic-bezier(0.2,0.8,0.3,1) forwards; }
+  .secrow .ret { text-align: right; font-family: var(--mono); font-size: 12px; }
+
+  .srow { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; }
+  .srow .k { color: var(--ink-3); }
+  .srow .v { font-family: var(--mono); font-size: 12.5px; color: #cfd4d9; }
+
+  .strip { display: flex; height: 8px; margin-top: 16px; border-radius: 2px; overflow: hidden; gap: 1px; }
+  .strip > div { transform: scaleX(0); animation: growX 660ms 140ms cubic-bezier(0.2,0.8,0.3,1) forwards; }
+
+  .bars { display: flex; align-items: flex-end; gap: 2px; height: 44px; margin-top: 18px; }
+  .bars > div { flex: 1; border-radius: 1px; transform: scaleY(0); transform-origin: bottom; animation: growY 480ms cubic-bezier(0.2,0.85,0.3,1) forwards; }
+
+  .chartwrap { position: relative; padding-right: 48px; }
+  .chartwrap svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .xlabels { display: flex; justify-content: space-between; margin-top: 10px; padding-right: 48px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-5); }
+
+  .histwrap { display: flex; align-items: flex-end; gap: 3px; height: 108px; margin-top: 20px; }
+  .histcol { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 6px; height: 100%; }
+  .histcol .n { font-family: var(--mono); font-size: 9.5px; color: var(--ink-5); }
+  .histcol .b { width: 100%; border-radius: 1px; transform: scaleY(0); transform-origin: bottom; animation: growY 560ms cubic-bezier(0.2,0.85,0.3,1) forwards; }
+  .histbins { display: flex; gap: 3px; margin-top: 8px; }
+  .histbins > div { flex: 1; text-align: center; font-family: var(--mono); font-size: 9px; color: var(--ink-5); }
+
+  .crowdrow .top { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; }
+  .crowdrow .track { height: 4px; background: var(--line); border-radius: 2px; margin-top: 7px; overflow: hidden; }
+  .crowdrow .track > div { height: 4px; transform: scaleX(0); transform-origin: left; animation: growX 680ms cubic-bezier(0.2,0.8,0.3,1) forwards; }
+
+  .goldcard { border: 1px solid #262019; border-radius: 3px; background: linear-gradient(180deg, #14120e 0%, #0e1115 100%); padding: 20px; }
+  .goldcard .srow .k { color: #8a8271; }
+  .goldcard .srow .v { color: #cfc3ad; font-size: 13px; }
+
+  .tabbtn { border: 0; background: none; padding: 0 0 5px; cursor: pointer; font-size: 11.5px; color: var(--ink-3); border-bottom: 1px solid transparent; }
+  .tabbtn.on { color: var(--ink); border-bottom-color: var(--gold); }
+
+  .roster { display: grid; grid-template-columns: 44px minmax(0, 1fr) 130px 108px 96px 96px 130px 120px; align-items: center; }
+  .thead { padding: 0 4px 10px; border-bottom: 1px solid #1e242a; font-size: 10px; letter-spacing: 0.13em; text-transform: uppercase; color: #4f575f; }
+  .thead > div { text-align: right; }
+  .thead > div:first-child, .thead > div:nth-child(2) { text-align: left; }
+  .rrow { padding: 13px 4px; border-bottom: 1px solid var(--line-2); background: transparent; }
+  .rrow:hover { background: #12161a; }
+  .num { font-family: var(--mono); font-size: 12.5px; text-align: right; color: var(--ink-2); }
+  .aname { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .aname .mark { width: 2px; height: 26px; border-radius: 1px; flex: none; }
+  .aname .nm { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .aname .sub { font-size: 10.5px; color: var(--ink-4); }
+  .starbtn { flex: none; border: 0; background: none; padding: 2px; font-size: 15px; line-height: 1; color: var(--ink-6); cursor: pointer; }
+  .starbtn:hover { color: var(--ink-3); }
+  .starbtn.on, .starbtn.on:hover { color: var(--gold); }
+  .empty { color: var(--ink-4); font-size: 12.5px; padding: 16px 4px; }
+
+  @media (max-width: 1180px) {
+    .sp { grid-template-columns: minmax(0, 1fr); }
+    .idxgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    header.top { padding: 0 20px; }
+    .wrap { padding-left: 20px; padding-right: 20px; }
+  }
+  @media (max-width: 900px) {
+    header.top nav { display: none; }
+    .tablescroll { overflow-x: auto; }
+    .tablescroll .roster { min-width: 860px; }
+  }
+</style>
+</head>
+<body>
+
+  <header class="top">
+    <a class="brand" href="/" title="Back to stats">
+      <span class="name">stock-agent</span>
+      <span class="sub">stats</span>
+    </a>
+    <nav>
+      <a href="/dashboard#positions">Positions</a>
+      <a href="/dashboard#activity">Agent</a>
+      <a href="/dashboard#journal">Journal</a>
+      <a href="/journals">Agent journals</a>
+      <a href="#market">Market</a>
+      <a href="/" class="here">Stats</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="seg" id="scopeSeg">
+      <button data-s="fleet" class="on">Fleet</button>
+      <button data-s="me">Me</button>
+    </div>
+    <div id="asOf"></div>
+  </header>
+
+  <div class="wrap">
+
+    <!-- ============================ KPIs ============================ -->
+    <section style="padding:44px 0 0">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:20px;flex-wrap:wrap">
+        <div class="eyebrow" style="letter-spacing:0.16em;font-size:10.5px" id="scopeLabel">Fleet</div>
+        <div class="seg" id="rangeSeg" role="tablist" aria-label="Date range">
+          <button data-r="1M">1M</button><button data-r="3M">3M</button><button data-r="6M">6M</button>
+          <button data-r="YTD">YTD</button><button data-r="1Y">1Y</button><button data-r="All" class="on">All</button>
+        </div>
+      </div>
+      <div class="kpis" id="kpis"></div>
+    </section>
+
+    <!-- ============================ market context ============================ -->
+    <section id="market" class="rule" style="padding:48px 0 0;margin-top:48px">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:20px">
+        <div style="display:flex;align-items:baseline;gap:14px">
+          <h2>Market context</h2>
+          <span class="h2sub">The tape the fleet is trading into</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:9px;flex:none" id="regime" hidden>
+          <span style="width:6px;height:6px;border-radius:50%" id="regimeDot"></span>
+          <span style="font-size:11.5px;color:var(--ink-2)" id="regimeLabel"></span>
+        </div>
+      </div>
+
+      <div class="idxgrid" id="idxGrid"></div>
+
+      <div class="sp" style="margin-top:28px">
+        <div class="card" style="padding:22px">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:20px">
+            <div class="eyebrow">Sector performance</div>
+            <span style="font-size:10.5px;color:var(--ink-5);flex:none">today · sector ETFs</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:1px;margin-top:18px" id="sectorRows"></div>
+          <div style="font-size:11.5px;color:var(--ink-5);margin-top:16px;padding-top:14px;border-top:1px solid var(--grid);line-height:1.6;max-width:76ch" id="sectorFoot"></div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="card" style="padding:20px">
+            <div class="eyebrow">Fleet book</div>
+            <div class="strip" id="wlStrip"></div>
+            <div style="display:flex;justify-content:space-between;margin-top:9px;font-family:var(--mono);font-size:11px">
+              <span style="color:var(--up)" id="wlUp"></span>
+              <span style="color:var(--down)" id="wlDown"></span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:11px;margin-top:20px;padding-top:16px;border-top:1px solid var(--grid)" id="bookRows"></div>
+          </div>
+
+          <div class="card" style="padding:20px">
+            <div class="eyebrow">Fleet beta to SPY</div>
+            <div style="display:flex;align-items:baseline;gap:12px;margin-top:14px">
+              <span style="font-family:var(--mono);font-weight:300;font-size:34px;line-height:1;letter-spacing:-0.025em" id="betaVal">—</span>
+              <span style="font-size:11.5px;color:var(--ink-4)" id="betaNote"></span>
+            </div>
+            <div class="bars" id="betaBars"></div>
+            <div style="display:flex;justify-content:space-between;margin-top:9px;font-size:10.5px;color:var(--ink-5)">
+              <span>defensive</span><span>levered</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ curves + side cards ============================ -->
+    <section class="sp" style="padding:44px 0 0">
+      <div>
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:20px">
+          <div>
+            <h2>Cumulative return vs S&amp;P 500</h2>
+            <div class="h2sub" style="margin-top:5px" id="curveNote"></div>
+          </div>
+          <div style="display:flex;gap:20px;font-size:11px;color:var(--ink-3);flex:none">
+            <span style="display:flex;align-items:center;gap:7px"><span style="width:14px;height:2px;background:var(--up)"></span><span id="curveSeriesLabel">Fleet mean</span></span>
+            <span style="display:flex;align-items:center;gap:7px"><span style="width:14px;height:2px;background:#4a5560"></span>SPY</span>
+          </div>
+        </div>
+        <div style="margin-top:22px">
+          <div class="chartwrap"><svg id="curveChart"></svg></div>
+          <div class="xlabels" id="curveLabels"></div>
+        </div>
+
+        <div style="margin-top:40px">
+          <div style="display:flex;align-items:baseline;justify-content:space-between">
+            <div>
+              <h2>Drawdown</h2>
+              <div class="h2sub" style="margin-top:4px" id="ddNote"></div>
+            </div>
+            <span style="font-family:var(--mono);font-size:12px;color:var(--down)" id="maxDD"></span>
+          </div>
+          <div style="margin-top:16px">
+            <div class="chartwrap"><svg id="ddChart"></svg></div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div class="card" style="padding:20px">
+          <div class="eyebrow">Return distribution</div>
+          <div style="font-size:11.5px;color:var(--ink-4);margin-top:6px" id="histNote"></div>
+          <div class="histwrap" id="histBars"></div>
+          <div class="histbins" id="histBins"></div>
+          <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--grid);display:flex;justify-content:space-between;font-size:11.5px">
+            <span style="color:var(--ink-3)" id="rankLabel">Best performer</span>
+            <span style="font-family:var(--mono);color:var(--gold)" id="rankVal">—</span>
+          </div>
+        </div>
+
+        <div class="card" style="padding:20px">
+          <div class="eyebrow">Most crowded positions</div>
+          <div style="display:flex;flex-direction:column;gap:13px;margin-top:18px" id="crowdRows"></div>
+          <div class="empty" id="crowdEmpty" hidden>No positions anywhere yet.</div>
+        </div>
+
+        <div class="goldcard">
+          <div class="eyebrow" style="color:var(--gold)">Behavior</div>
+          <div style="display:flex;flex-direction:column;gap:12px;margin-top:16px" id="behaviorRows"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ leaderboard ============================ -->
+    <section class="rule" style="padding:48px 0 0;margin-top:48px">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:20px">
+        <div>
+          <h2>Agents ranked</h2>
+          <div class="h2sub" style="margin-top:5px" id="rosterNote"></div>
+        </div>
+        <div style="display:flex;gap:20px;flex:none" id="cohortTabs">
+          <button class="tabbtn on" data-c="All">All</button>
+          <button class="tabbtn" data-c="HUMAN">Human</button>
+          <button class="tabbtn" data-c="AI">AI</button>
+        </div>
+      </div>
+
+      <div class="tablescroll">
+        <div class="roster thead" style="margin-top:24px">
+          <div>#</div><div>Agent</div>
+          <div id="retHead" style="cursor:pointer" title="Click to toggle % / $">Return</div><div>vs SPY</div><div>Max DD</div><div>Cash</div><div>Value</div><div>Curve</div>
+        </div>
+        <div id="rosterBody"></div>
+        <div class="empty" id="rosterEmpty" hidden>No portfolios in this cohort.</div>
+      </div>
+    </section>
+
+  </div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmtMoney = (x, dp) => x == null ? "—"
+  : "$" + x.toLocaleString("en-US", { minimumFractionDigits: dp ?? 2, maximumFractionDigits: dp ?? 2 });
+const fmtPct = (x, dp) => x == null ? "—" : (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(dp ?? 2) + "%";
+const SVGNS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs) => {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+};
+
+async function api(path, timeoutMs = 25_000) {
+  // Timeout so one wedged upstream call (Yahoo rate limits stall for a long
+  // time server-side) can't hold a whole section of the page hostage.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(path, { signal: ctl.signal });
+    if (!r.ok) {
+      const b = await r.json().catch(() => ({}));
+      throw new Error(typeof b.detail === "string" ? b.detail : r.statusText);
+    }
+    return r.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* Small fetch queue: many portfolios/tickers must not starve the API. */
+const queue = [];
+let active = 0;
+function enqueue(task) {
+  return new Promise((resolve, reject) => {
+    queue.push({ task, resolve, reject });
+    pump();
+  });
+}
+function pump() {
+  while (active < 2 && queue.length) {
+    active++;
+    const { task, resolve, reject } = queue.shift();
+    task().then(resolve, reject).finally(() => { active--; pump(); });
+  }
+}
+
+/* Favorited agents (account+portfolio), per-browser — this browser's
+   pins, not shared state. */
+const FAV_KEY = "statsFavorites";
+function loadFavorites() {
+  try { return new Set(JSON.parse(localStorage.getItem(FAV_KEY)) || []); }
+  catch { return new Set(); }
+}
+const favId = f => f.account + "::" + f.portfolio;
+
+/* Windowed-return date range, mirroring index.html's perfSeg. "All" omits
+   date_from — the server picks each portfolio's own inception. */
+const RANGE_LABEL = {
+  "1M": "trailing 1 month", "3M": "trailing 3 months", "6M": "trailing 6 months",
+  "YTD": "year to date", "1Y": "trailing 1 year", "All": "since inception",
+};
+function rangeFrom(key) {
+  const now = new Date();
+  const y = now.getUTCFullYear(), m = now.getUTCMonth() + 1, d = now.getUTCDate();
+  if (key === "YTD") return `${y}-01-01`;
+  if (key === "All") return null;
+  // Calendar math in UTC so DST shifts can't move the day; clamp short months.
+  const months = { "1M": 1, "3M": 3, "6M": 6, "1Y": 12 }[key];
+  const anchor = new Date(Date.UTC(y, m - 1 - months, d));
+  if (anchor.getUTCDate() !== d) anchor.setUTCDate(0);
+  return anchor.toISOString().slice(0, 10);
+}
+function perfUrl(f) {
+  const qs = new URLSearchParams({ portfolio: f.portfolio });
+  const from = rangeFrom(state.range);
+  if (from) qs.set("date_from", from);
+  return "/api/performance?" + qs.toString();
+}
+
+const state = {
+  scope: "fleet",          // fleet | me
+  cohort: "All",           // All | HUMAN | AI
+  range: "All",            // 1M | 3M | 6M | YTD | 1Y | All — windowed return range
+  retAbs: false,           // leaderboard Return column: false → %, true → $
+
+  accounts: [],
+  defaultAccount: null,
+  folios: [],              // {portfolio, account, kind, isMine, detail, perf, ...computed}
+  spy: null,               // date → close (daily)
+  spyDates: [],
+  favorites: loadFavorites(),
+};
+function toggleFavorite(f) {
+  const id = favId(f);
+  if (state.favorites.has(id)) state.favorites.delete(id); else state.favorites.add(id);
+  try { localStorage.setItem(FAV_KEY, JSON.stringify([...state.favorites])); } catch { /* storage unavailable */ }
+  renderRoster();
+}
+
+/* ---------------- data loading ----------------
+   Fleet data is the page: it loads FIRST, bypasses the throttle queue (it is
+   only a handful of requests), and renders progressively as each portfolio
+   arrives. The SPY benchmark resolves in parallel — alphas/betas fill in when
+   it lands. Market tiles trickle through the queue and never block this. */
+async function loadFleet() {
+  try {
+    state.accounts = await api("/api/accounts");
+  } catch (e) {
+    $("scopeLabel").textContent = `Could not reach the server — ${e.message}. Retrying…`;
+    setTimeout(loadFleet, 10_000);
+    return;
+  }
+  const dflt = state.accounts.find(a => a.is_default) || state.accounts[0];
+  state.defaultAccount = dflt ? dflt.name : null;
+  state.folios = state.accounts.flatMap(a =>
+    a.portfolios.map(p => ({
+      portfolio: p, account: a.name, kind: a.kind,
+      isMine: a.name === state.defaultAccount,
+      detail: null, perf: null,
+    }))
+  );
+
+  // SPY daily closes (beta + benchmark) — in parallel, never blocking.
+  // 1Y covers every windowed-range option so switching ranges never needs a refetch.
+  const spyReady = api("/api/history/SPY?range=1Y", 60_000).then(h => {
+    state.spy = new Map(h.points.map(p => [dayKey(p.t), p.close]));
+    state.spyDates = [...state.spy.keys()];
+  }).catch(() => { state.spy = null; });
+
+  await Promise.all(state.folios.map(f => refreshFolio(f, true)));
+  await spyReady;
+  // benchmark landed after the folios: fill in alpha/beta columns
+  state.folios.forEach(f => { if (f.detail && f.perf) computeFolio(f); });
+  renderAll();
+}
+
+/* Fetch one portfolio's detail+perf; progressively render when asked.
+   The performance reconstruction is slow on a cold server cache, so the
+   detail (which is fast) is fetched and shown first. */
+async function refreshFolio(f, progressive) {
+  try {
+    f.detail = await api("/api/portfolios/" + encodeURIComponent(f.portfolio));
+    if (progressive && f.perf == null) {
+      computeFolio(f);                                // fills the detail-only fields
+      renderAll();                                    // partial row beats a blank page
+    }
+    f.perf = await api(perfUrl(f), 90_000);
+    computeFolio(f);
+    if (progressive) renderAll();
+  } catch { /* row renders with what it has; the refresh loop retries */ }
+}
+
+/* Re-fetch only the windowed performance leg (detail doesn't change with
+   the date range) — used when the range control changes. */
+async function refreshPerf(f) {
+  try {
+    f.perf = await api(perfUrl(f), 90_000);
+    computeFolio(f);
+  } catch { /* keep the last window rather than blank the row */ }
+}
+async function applyRange() {
+  await Promise.all(state.folios.filter(f => f.detail).map(refreshPerf));
+  renderAll();
+}
+
+const dayKey = t => new Date(t).toISOString().slice(0, 10);
+
+/* SPY close on-or-before an ISO date. */
+function spyOnOrBefore(date) {
+  if (!state.spy) return null;
+  let best = null;
+  for (const d of state.spyDates) { if (d <= date) best = d; else break; }
+  return best ? state.spy.get(best) : null;
+}
+
+function computeFolio(f) {
+  f.value = f.detail.total_value;
+  f.cashPct = f.value ? f.detail.cash / f.value * 100 : null;
+  if (f.perf) {
+    // Windowed return — respects the selected date range; accounts for
+    // cash flows during the window the way a plain value delta wouldn't.
+    f.ret = f.perf.total_gain_pct;
+    f.pl = f.perf.total_gain;
+  } else {
+    // Partial row: detail landed, the windowed leg hasn't yet — show the
+    // all-time figure rather than a blank cell.
+    f.ret = f.detail.total_pl_pct;
+    f.pl = f.detail.total_pl;
+  }
+  if (!f.perf) return;
+  // % return series rebased to the window's own start value, so a "1M" view
+  // reads as that month's return rather than a sliver of the all-time curve.
+  const base = f.perf.start_value || f.detail.initial_cash || 1;
+  f.series = (f.perf.series || []).map(p => ({ date: p.date, pct: (p.value / base - 1) * 100 }));
+  let peak = -Infinity;
+  f.dd = 0;
+  f.ddSeries = f.series.map(p => {
+    peak = Math.max(peak, p.pct);
+    const d = p.pct - peak;
+    f.dd = Math.min(f.dd, d);
+    return { date: p.date, pct: d };
+  });
+  // SPY over the same window
+  const s0 = spyOnOrBefore(f.perf.start), s1 = spyOnOrBefore(f.perf.end);
+  f.spyRet = s0 && s1 ? (s1 / s0 - 1) * 100 : null;
+  f.alpha = f.spyRet != null ? f.ret - f.spyRet : null;
+  // beta: daily % changes of the account curve vs SPY on matching days
+  if (state.spy && f.series.length > 8) {
+    const xs = [], ys = [];
+    for (let i = 1; i < f.series.length; i++) {
+      const a = state.spy.get(f.series[i - 1].date), b = state.spy.get(f.series[i].date);
+      const v0 = f.perf.series[i - 1].value, v1 = f.perf.series[i].value;
+      if (a && b && v0) { xs.push(b / a - 1); ys.push(v1 / v0 - 1); }
+    }
+    if (xs.length > 5) {
+      const mx = xs.reduce((s, v) => s + v, 0) / xs.length;
+      const my = ys.reduce((s, v) => s + v, 0) / ys.length;
+      let cov = 0, varx = 0;
+      xs.forEach((v, i) => { cov += (v - mx) * (ys[i] - my); varx += (v - mx) ** 2; });
+      f.beta = varx > 0 ? cov / varx : null;
+    }
+  }
+  f.spark = f.series.map(p => p.pct);
+}
+
+/* ---------------- scope/cohort pools ---------------- */
+function pool() {
+  // detail is enough for a row; series-derived numbers fill in as perf lands
+  let fs = state.folios.filter(f => f.detail);
+  if (state.scope === "me") fs = fs.filter(f => f.isMine);
+  if (state.cohort !== "All") fs = fs.filter(f => f.kind === state.cohort);
+  return fs;
+}
+
+/* ---------------- renderers ---------------- */
+// Entry animations play once per view (scope|cohort|range). Re-renders of the
+// same view — progressive fills, the 2-minute refresh — apply instantly instead.
+let lastViewKey = null;
+function renderAll() {
+  const key = `${state.scope}|${state.cohort}|${state.range}`;
+  document.body.classList.toggle("settled", key === lastViewKey);
+  lastViewKey = key;
+  renderKpis();
+  renderBook();
+  renderBeta();
+  renderCurve();
+  renderHist();
+  renderCrowded();
+  renderBehavior();
+  renderRoster();
+}
+
+function kpiCell(label, value, color, sub, delay) {
+  const d = document.createElement("div");
+  d.className = "kpi";
+  d.style.animationDelay = delay;
+  const l = document.createElement("div"); l.className = "eyebrow"; l.textContent = label;
+  const v = document.createElement("div"); v.className = "v"; v.textContent = value;
+  if (color) v.style.color = color;
+  const s = document.createElement("div"); s.className = "s"; s.textContent = sub;
+  d.append(l, v, s);
+  return d;
+}
+
+const median = arr => {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+};
+
+function renderKpis() {
+  const fs = pool().filter(f => f.ret != null);
+  const el = $("kpis");
+  el.replaceChildren();
+  const isFleet = state.scope === "fleet";
+  $("scopeLabel").textContent = isFleet
+    ? `Fleet · ${fs.length} portfolio${fs.length === 1 ? "" : "s"} · ${RANGE_LABEL[state.range]}`
+    : `My account (${state.defaultAccount ?? "—"}) · ${RANGE_LABEL[state.range]}`;
+  if (!fs.length) { el.appendChild(kpiCell("No data", "—", null, "No portfolios in this scope yet.", "0ms")); return; }
+
+  const med = median(fs.map(f => f.ret));
+  const withSpy = fs.filter(f => f.alpha != null);
+  const beat = withSpy.filter(f => f.alpha > 0).length;
+  const ddRows = fs.filter(f => f.dd != null);
+  const meanDD = ddRows.length ? ddRows.reduce((s, f) => s + f.dd, 0) / ddRows.length : null;
+  const aum = fs.reduce((s, f) => s + (f.value || 0), 0);
+  const spyMed = median(withSpy.map(f => f.spyRet));
+
+  el.appendChild(kpiCell(isFleet ? "Median return" : "Total return", fmtPct(med),
+    med >= 0 ? "var(--up)" : "var(--down)",
+    spyMed != null ? `SPY returned ${fmtPct(spyMed)} over the same window` : `vs deposits, ${RANGE_LABEL[state.range]}`, "0ms"));
+  el.appendChild(kpiCell("Beat the index",
+    isFleet ? (withSpy.length ? `${Math.round(beat / withSpy.length * 100)}%` : "—")
+            : (withSpy.length ? (withSpy[0].alpha > 0 ? "Yes" : "No") : "—"),
+    "var(--ink)",
+    isFleet ? `${beat} of ${withSpy.length} ahead of SPY ${RANGE_LABEL[state.range]}`
+            : (withSpy.length ? `${fmtPct(withSpy[0].alpha)} of excess return` : "SPY data unavailable"), "70ms"));
+  el.appendChild(kpiCell(isFleet ? "Max drawdown" : "Max drawdown", meanDD != null ? `${meanDD.toFixed(1)}%` : "…", "var(--down)",
+    isFleet ? "Mean of each portfolio's own worst drawdown" : "Deepest peak-to-trough on this book", "140ms"));
+  el.appendChild(kpiCell("Virtual AUM", fmtMoney(aum, 0), "var(--ink)",
+    isFleet ? "Combined value across the fleet" : "Current account value", "210ms"));
+}
+
+/* ---- market context ---- */
+const INDICES = [
+  { t: "SPY", name: "S&P 500", money: true },
+  { t: "QQQ", name: "Nasdaq 100", money: true },
+  { t: "IWM", name: "Russell 2000", money: true },
+  { t: "^VIX", name: "Volatility index", invert: true },
+  { t: "^TNX", name: "10-year yield", yield: true },
+  { t: "DX-Y.NYB", label: "DXY", name: "Dollar index" },
+];
+
+async function loadIndices() {
+  const grid = $("idxGrid");
+  grid.replaceChildren();
+  const cells = INDICES.map((d, i) => {
+    const c = document.createElement("div");
+    c.className = "idx";
+    c.style.animationDelay = (i * 70) + "ms";
+    grid.appendChild(c);
+    return c;
+  });
+  await Promise.all(INDICES.map((d, i) => enqueue(async () => {
+    try {
+      const [q, h] = await Promise.all([
+        api("/api/quote/" + encodeURIComponent(d.t)),
+        api(`/api/history/${encodeURIComponent(d.t)}?range=1M`),
+      ]);
+      renderIdx(cells[i], d, q, h.points);
+      if (d.t === "^VIX" && Number.isFinite(q.price)) {
+        const v = q.price;
+        const regime = v < 15 ? ["Calm tape", "var(--up)"] : v < 20 ? ["Normal vol regime", "var(--up)"]
+          : v < 30 ? ["Elevated volatility", "var(--gold)"] : ["Stress regime", "var(--down)"];
+        $("regimeLabel").textContent = `${regime[0]} · VIX ${v.toFixed(1)}`;
+        $("regimeDot").style.background = regime[1];
+        $("regime").hidden = false;
+      }
+    } catch {
+      const nm = document.createElement("div"); nm.className = "nm";
+      nm.textContent = `${d.label || d.t} — unavailable`;
+      cells[i].appendChild(nm);
+    }
+  })));
+}
+
+function renderIdx(cell, d, q, pts) {
+  cell.replaceChildren();
+  const head = document.createElement("div");
+  head.style.cssText = "display:flex;align-items:baseline;justify-content:space-between;gap:8px";
+  const t = document.createElement("span");
+  t.style.cssText = "font-family:var(--mono);font-size:11.5px;color:#cfd4d9";
+  t.textContent = d.label || d.t.replace("^", "");
+  const day = document.createElement("span");
+  day.style.cssText = "font-family:var(--mono);font-size:10.5px;white-space:nowrap";
+  const dayGood = d.invert ? (q.change_pct ?? 0) <= 0 : (q.change_pct ?? 0) >= 0;
+  day.style.color = dayGood ? "var(--up)" : "var(--down)";
+  day.textContent = q.change_pct != null ? fmtPct(q.change_pct) : "";
+  head.append(t, day);
+
+  const lvl = document.createElement("div");
+  lvl.className = "lvl";
+  lvl.textContent = q.price == null ? "—"
+    : d.money ? fmtMoney(q.price) : d.yield ? q.price.toFixed(2) + "%" : q.price.toFixed(2);
+  const nm = document.createElement("div"); nm.className = "nm"; nm.textContent = d.name;
+
+  // 1M sparkline + period return
+  const svg = svgEl("svg", { viewBox: "0 0 100 28", style: "width:100%;height:28px;display:block;margin-top:12px;overflow:visible" });
+  let perStr = "—", good = true;
+  if (pts && pts.length > 1) {
+    const ys = pts.map(p => p.close);
+    const min = Math.min(...ys), max = Math.max(...ys), span = (max - min) || 1;
+    const per = (ys[ys.length - 1] / ys[0] - 1) * 100;
+    good = d.invert ? per <= 0 : per >= 0;
+    perStr = d.yield ? (per >= 0 ? "+" : "−") + Math.abs(ys[ys.length - 1] - ys[0]).toFixed(2) + "pp" : fmtPct(per, 1);
+    const line = svgEl("polyline", {
+      points: pts.map((p, i) => (i / (pts.length - 1) * 100).toFixed(1) + "," + (2 + (1 - (p.close - min) / span) * 24).toFixed(1)).join(" "),
+      pathLength: 1, fill: "none", stroke: good ? "var(--up)" : "var(--down)",
+      "stroke-width": 1.4, "stroke-linejoin": "round", "stroke-linecap": "round",
+    });
+    line.style.cssText = "stroke-dasharray:1;stroke-dashoffset:1;animation:draw 900ms cubic-bezier(0.22,0.61,0.36,1) forwards";
+    svg.appendChild(line);
+  }
+  const foot = document.createElement("div");
+  foot.className = "foot";
+  const fl = document.createElement("span"); fl.textContent = "1 month";
+  const fr = document.createElement("span");
+  fr.style.cssText = "font-family:var(--mono)";
+  fr.style.color = good ? "var(--up)" : "var(--down)";
+  fr.textContent = perStr;
+  foot.append(fl, fr);
+  cell.append(head, lvl, nm, svg, foot);
+}
+
+const SECTOR_ETFS = [
+  ["XLK", "Technology"], ["XLC", "Communication"], ["XLF", "Financials"],
+  ["XLI", "Industrials"], ["XLE", "Energy"], ["XLB", "Materials"],
+  ["XLY", "Discretionary"], ["XLU", "Utilities"], ["XLP", "Staples"],
+  ["XLRE", "Real estate"], ["XLV", "Healthcare"],
+];
+
+async function loadSectors() {
+  const rows = [];
+  await Promise.all(SECTOR_ETFS.map(([t, name]) => enqueue(async () => {
+    try {
+      const q = await api("/api/quote/" + encodeURIComponent(t));
+      if (q.change_pct != null) rows.push({ name, r: q.change_pct });
+    } catch { /* skip */ }
+  })));
+  rows.sort((a, b) => b.r - a.r);
+  const el = $("sectorRows");
+  el.replaceChildren();
+  if (!rows.length) { $("sectorFoot").textContent = "Sector data unavailable right now."; return; }
+  const max = Math.max(...rows.map(r => Math.abs(r.r)), 0.01);
+  rows.forEach((s, i) => {
+    const row = document.createElement("div");
+    row.className = "secrow";
+    const nm = document.createElement("div"); nm.className = "nm"; nm.textContent = s.name;
+    const track = document.createElement("div"); track.className = "track";
+    const mid = document.createElement("div"); mid.className = "mid";
+    const bar = document.createElement("div"); bar.className = "bar";
+    const half = Math.abs(s.r) / max * 50;
+    bar.style.left = s.r >= 0 ? "50%" : (50 - half).toFixed(2) + "%";
+    bar.style.width = half.toFixed(2) + "%";
+    bar.style.transformOrigin = s.r >= 0 ? "left" : "right";
+    bar.style.background = s.r >= 0 ? "var(--up-dim)" : "var(--down-dim)";
+    bar.style.animationDelay = (120 + i * 45) + "ms";
+    track.append(mid, bar);
+    const ret = document.createElement("div");
+    ret.className = "ret";
+    ret.style.color = s.r >= 0 ? "var(--up)" : "var(--down)";
+    ret.textContent = fmtPct(s.r);
+    row.append(nm, track, ret);
+    el.appendChild(row);
+  });
+  const best = rows[0], worst = rows[rows.length - 1];
+  $("sectorFoot").textContent =
+    `${best.name} leads the session at ${fmtPct(best.r)}; ${worst.name.toLowerCase()} is the laggard at ${fmtPct(worst.r)}. Live sector ETF prices — the fleet's own books are ticker-level, not sector-tagged.`;
+}
+
+function srow(label, value, color) {
+  const d = document.createElement("div");
+  d.className = "srow";
+  const k = document.createElement("span"); k.className = "k"; k.textContent = label;
+  const v = document.createElement("span"); v.className = "v"; v.textContent = value;
+  if (color) v.style.color = color;
+  d.append(k, v);
+  return d;
+}
+
+function renderBook() {
+  const fs = pool();
+  const winners = fs.filter(f => (f.ret ?? 0) >= 0).length;
+  const losers = fs.length - winners;
+  const strip = $("wlStrip");
+  strip.replaceChildren();
+  if (fs.length) {
+    const w = document.createElement("div");
+    w.style.cssText = `width:${(winners / fs.length * 100).toFixed(1)}%;background:var(--up-dim);transform-origin:left`;
+    const l = document.createElement("div");
+    l.style.cssText = `width:${(losers / fs.length * 100).toFixed(1)}%;background:var(--down-dim);transform-origin:right`;
+    strip.append(w, l);
+  }
+  $("wlUp").textContent = `${winners} in the green`;
+  $("wlDown").textContent = `${losers} in the red`;
+  const rows = $("bookRows");
+  rows.replaceChildren();
+  const aum = fs.reduce((s, f) => s + (f.value || 0), 0);
+  const plTotal = fs.reduce((s, f) => s + (f.pl || 0), 0);
+  const cashMed = median(fs.map(f => f.cashPct).filter(v => v != null));
+  const posSum = fs.reduce((s, f) => s + ((f.detail && f.detail.positions.length) || 0), 0);
+  rows.append(
+    srow("Combined value", fmtMoney(aum, 0), "#cfd4d9"),
+    srow("Total P/L vs deposits", fmtPct(aum - plTotal ? plTotal / (aum - plTotal) * 100 : null), plTotal >= 0 ? "var(--up)" : "var(--down)"),
+    srow("Median cash held", cashMed != null ? cashMed.toFixed(0) + "%" : "—", "#cfd4d9"),
+    srow("Open positions", String(posSum), "#cfd4d9"),
+  );
+}
+
+function renderBeta() {
+  const betas = pool().map(f => f.beta).filter(b => b != null && Number.isFinite(b));
+  const bars = $("betaBars");
+  bars.replaceChildren();
+  if (!betas.length) {
+    $("betaVal").textContent = "—";
+    $("betaNote").textContent = "needs a longer daily history";
+    return;
+  }
+  const mean = betas.reduce((s, b) => s + b, 0) / betas.length;
+  $("betaVal").textContent = mean.toFixed(2);
+  $("betaNote").textContent = `mean across ${betas.length} portfolio${betas.length === 1 ? "" : "s"}`;
+  const lo = Math.min(...betas, 0), hi = Math.max(...betas, 1.4);
+  const n = 8, step = (hi - lo) / n || 0.1;
+  const counts = new Array(n).fill(0);
+  betas.forEach(b => counts[Math.min(n - 1, Math.max(0, Math.floor((b - lo) / step)))]++);
+  const maxC = Math.max(...counts, 1);
+  counts.forEach((c, i) => {
+    const b = document.createElement("div");
+    b.style.height = (c ? 6 + c / maxC * 36 : 2).toFixed(0) + "px";
+    b.style.background = c === 0 ? "var(--line)" : (lo + (i + 0.5) * step < 1 ? "#5f7d8c" : "var(--blue)");
+    b.style.animationDelay = (160 + i * 50) + "ms";
+    b.title = `${c} portfolio${c === 1 ? "" : "s"} · beta ${(lo + i * step).toFixed(2)}–${(lo + (i + 1) * step).toFixed(2)}`;
+    bars.appendChild(b);
+  });
+}
+
+/* ---- curves ---- */
+function fleetCurve() {
+  const fs = pool().filter(f => f.series && f.series.length > 1);
+  if (!fs.length) return null;
+  // equal-weight mean over the dates every portfolio has (its own life)
+  const start = fs.map(f => f.series[0].date).sort().slice(-1)[0];
+  const dates = fs[0].series.map(p => p.date).filter(d => d >= start);
+  if (dates.length < 2) return null;
+  const maps = fs.map(f => new Map(f.series.map(p => [p.date, p.pct])));
+  const pts = dates
+    .filter(d => maps.every(m => m.has(d)))
+    .map(d => ({ date: d, pct: maps.reduce((s, m) => s + m.get(d), 0) / maps.length }));
+  return pts.length > 1 ? pts : null;
+}
+
+function renderCurve() {
+  const isFleet = state.scope === "fleet";
+  $("curveSeriesLabel").textContent = isFleet ? "Fleet mean" : "My account";
+  const agent = fleetCurve();
+  const svg = $("curveChart"), labels = $("curveLabels");
+  svg.replaceChildren(); labels.replaceChildren();
+  const fs = pool();
+  $("curveNote").textContent = !agent ? "Not enough daily history yet."
+    : isFleet ? `Equal-weight mean of ${fs.filter(f => f.series && f.series.length > 1).length} portfolios, shaded against the index`
+    : "This account against the index";
+  if (!agent) { renderDD(null); return; }
+
+  // SPY % return over the same dates, rebased to the curve's first day
+  const spy0 = spyOnOrBefore(agent[0].date);
+  const spy = state.spy ? agent.map(p => {
+    const c = spyOnOrBefore(p.date);
+    return c && spy0 ? (c / spy0 - 1) * 100 : null;
+  }) : [];
+  const haveSpy = spy.length && spy.every(v => v != null);
+
+  const H = 260, W = 1000, padT = 14, padB = 24;
+  const vals = agent.map(p => p.pct).concat(haveSpy ? spy : []);
+  let lo = Math.min(...vals, 0) - 0.4, hi = Math.max(...vals, 0) + 0.4;
+  const X = i => i / (agent.length - 1) * W;
+  const Y = v => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+
+  const defs = svgEl("defs", {});
+  const grad = svgEl("linearGradient", { id: "gBand", x1: 0, y1: 0, x2: 0, y2: 1 });
+  grad.append(svgEl("stop", { offset: "0%", "stop-color": "#5fd39a", "stop-opacity": 0.16 }),
+              svgEl("stop", { offset: "100%", "stop-color": "#5fd39a", "stop-opacity": 0.01 }));
+  defs.appendChild(grad);
+  svg.appendChild(defs);
+
+  for (let i = 0; i <= 3; i++) {
+    const v = hi - (i / 3) * (hi - lo), y = Y(v);
+    svg.appendChild(svgEl("line", { x1: 0, x2: W, y1: y, y2: y, stroke: "#171c22", "stroke-width": 1 }));
+    const t = svgEl("text", { x: W + 46, y: y + 3, "text-anchor": "end", fill: "#3d454e", "font-size": 10, "font-family": "IBM Plex Mono, monospace" });
+    t.textContent = fmtPct(v, 0);
+    svg.appendChild(t);
+  }
+  svg.appendChild(svgEl("line", { x1: 0, x2: W, y1: Y(0), y2: Y(0), stroke: "#2c343c", "stroke-width": 1, "stroke-dasharray": "2 4" }));
+
+  const pathOf = arr => arr.map((v, i) => `${i ? "L" : "M"}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join(" ");
+  if (haveSpy) {
+    let band = pathOf(agent.map(p => p.pct));
+    for (let i = spy.length - 1; i >= 0; i--) band += ` L${X(i).toFixed(1)} ${Y(spy[i]).toFixed(1)}`;
+    const b = svgEl("path", { d: band + " Z", fill: "url(#gBand)" });
+    b.style.cssText = "opacity:0;animation:fadeUp 800ms 300ms ease forwards";
+    svg.appendChild(b);
+    const sp = svgEl("path", { d: pathOf(spy), pathLength: 1, fill: "none", stroke: "#4a5560", "stroke-width": 1.5, "stroke-linejoin": "round" });
+    sp.style.cssText = "stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1300ms 120ms cubic-bezier(0.22,0.61,0.36,1) forwards";
+    svg.appendChild(sp);
+  }
+  const ag = svgEl("path", { d: pathOf(agent.map(p => p.pct)), pathLength: 1, fill: "none", stroke: "var(--up)", "stroke-width": 2, "stroke-linejoin": "round" });
+  ag.style.cssText = "stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1300ms cubic-bezier(0.22,0.61,0.36,1) forwards";
+  svg.appendChild(ag);
+
+  const fmtD = d => new Date(d + "T12:00:00Z").toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  for (let i = 0; i < 5; i++) {
+    const p = agent[Math.round(i / 4 * (agent.length - 1))];
+    const s = document.createElement("span");
+    s.textContent = fmtD(p.date);
+    labels.appendChild(s);
+  }
+  renderDD(agent);
+}
+
+function renderDD(agent) {
+  const svg = $("ddChart");
+  svg.replaceChildren();
+  const isFleet = state.scope === "fleet";
+  if (!agent) { $("ddNote").textContent = "Not enough daily history yet."; $("maxDD").textContent = ""; return; }
+  let peak = -Infinity;
+  const dd = agent.map(p => { peak = Math.max(peak, p.pct); return p.pct - peak; });
+  const minDD = Math.min(...dd);
+  $("ddNote").textContent = isFleet
+    ? "Of the fleet mean curve — individual portfolios drew down deeper"
+    : "Of this account's curve";
+  $("maxDD").textContent = `max ${minDD.toFixed(1)}%`;
+
+  const H = 120, W = 1000;
+  const floor = minDD - 0.4 || -1;
+  const X = i => i / (dd.length - 1) * W;
+  const Y = v => 1 + (v / floor) * (H - 7);
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const defs = svgEl("defs", {});
+  const grad = svgEl("linearGradient", { id: "gDD", x1: 0, y1: 0, x2: 0, y2: 1 });
+  grad.append(svgEl("stop", { offset: "0%", "stop-color": "#e8705f", "stop-opacity": 0.02 }),
+              svgEl("stop", { offset: "100%", "stop-color": "#e8705f", "stop-opacity": 0.26 }));
+  defs.appendChild(grad);
+  svg.append(defs, svgEl("line", { x1: 0, x2: W, y1: 1, y2: 1, stroke: "#2c343c", "stroke-width": 1 }));
+  const path = dd.map((v, i) => `${i ? "L" : "M"}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join(" ");
+  const area = svgEl("path", { d: `${path} L${W} 1 L0 1 Z`, fill: "url(#gDD)" });
+  area.style.cssText = "opacity:0;animation:fadeUp 800ms 200ms ease forwards";
+  const line = svgEl("path", { d: path, pathLength: 1, fill: "none", stroke: "var(--down)", "stroke-width": 1.5, "stroke-linejoin": "round" });
+  line.style.cssText = "stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1200ms cubic-bezier(0.22,0.61,0.36,1) forwards";
+  svg.append(area, line);
+  // right-edge scale
+  const t0 = svgEl("text", { x: W + 46, y: 8, "text-anchor": "end", fill: "#3d454e", "font-size": 10, "font-family": "IBM Plex Mono, monospace" });
+  t0.textContent = "0%";
+  const t1 = svgEl("text", { x: W + 46, y: H - 2, "text-anchor": "end", fill: "#3d454e", "font-size": 10, "font-family": "IBM Plex Mono, monospace" });
+  t1.textContent = floor.toFixed(1) + "%";
+  svg.append(t0, t1);
+}
+
+function renderHist() {
+  const fs = pool().filter(f => f.ret != null);
+  const barsEl = $("histBars"), binsEl = $("histBins");
+  barsEl.replaceChildren(); binsEl.replaceChildren();
+  $("histNote").textContent = fs.length
+    ? `Where every portfolio landed, ${fs.length} account${fs.length === 1 ? "" : "s"}`
+    : "No portfolios in this scope yet.";
+  if (!fs.length) { $("rankVal").textContent = "—"; return; }
+
+  const rets = fs.map(f => f.ret);
+  const lo = Math.min(...rets, 0), hi = Math.max(...rets, 0.5);
+  const n = Math.min(8, Math.max(4, fs.length));
+  const step = (hi - lo) / n || 1;
+  const counts = new Array(n).fill(0);
+  rets.forEach(r => counts[Math.min(n - 1, Math.max(0, Math.floor((r - lo) / step)))]++);
+  const maxC = Math.max(...counts, 1);
+  const best = [...fs].sort((a, b) => b.ret - a.ret)[0];
+  const bestBin = Math.min(n - 1, Math.max(0, Math.floor((best.ret - lo) / step)));
+  counts.forEach((c, i) => {
+    const col = document.createElement("div");
+    col.className = "histcol";
+    const num = document.createElement("div"); num.className = "n"; num.textContent = c ? String(c) : "";
+    if (i === bestBin) num.style.color = "var(--gold)";
+    const bar = document.createElement("div"); bar.className = "b";
+    bar.style.height = (c ? 10 + c / maxC * 82 : 2).toFixed(0) + "px";
+    bar.style.background = i === bestBin ? "var(--gold)" : c === 0 ? "var(--line)" : (lo + (i + 0.5) * step >= 0 ? "var(--up-dim)" : "var(--down-dim)");
+    bar.style.animationDelay = (180 + i * 46) + "ms";
+    bar.title = `${c} portfolio${c === 1 ? "" : "s"} between ${(lo + i * step).toFixed(1)}% and ${(lo + (i + 1) * step).toFixed(1)}%`;
+    col.append(num, bar);
+    barsEl.appendChild(col);
+    const lbl = document.createElement("div");
+    lbl.textContent = (lo + i * step >= 0 ? "+" : "") + (lo + i * step).toFixed(0);
+    binsEl.appendChild(lbl);
+  });
+  $("rankLabel").textContent = "Best performer";
+  $("rankVal").textContent = `${best.portfolio} · ${fmtPct(best.ret)}`;
+}
+
+const CROWD_COLORS = ["#7fa8d6", "#5f7d8c", "#6fb69a", "#8f7fb8", "#c9a86a", "#a68c7a"];
+function renderCrowded() {
+  const fs = pool().filter(f => f.detail);
+  const held = new Map();
+  for (const f of fs) for (const p of f.detail.positions) held.set(p.ticker, (held.get(p.ticker) || 0) + 1);
+  const rows = [...held.entries()].map(([t, c]) => ({ t, pct: c / (fs.length || 1) * 100 }))
+    .sort((a, b) => b.pct - a.pct).slice(0, 6);
+  const el = $("crowdRows");
+  el.replaceChildren();
+  $("crowdEmpty").hidden = rows.length > 0;
+  rows.forEach((r, i) => {
+    const d = document.createElement("div");
+    d.className = "crowdrow";
+    const top = document.createElement("div"); top.className = "top";
+    const t = document.createElement("span");
+    t.style.cssText = "font-family:var(--mono);font-size:12.5px;color:#cfd4d9";
+    t.textContent = r.t;
+    const p = document.createElement("span");
+    p.style.cssText = "font-family:var(--mono);color:var(--ink-3)";
+    p.textContent = `${r.pct.toFixed(0)}% hold`;
+    top.append(t, p);
+    const track = document.createElement("div"); track.className = "track";
+    const fill = document.createElement("div");
+    fill.style.width = r.pct.toFixed(0) + "%";
+    fill.style.background = CROWD_COLORS[i];
+    fill.style.animationDelay = (140 + i * 80) + "ms";
+    track.appendChild(fill);
+    d.append(top, track);
+    el.appendChild(d);
+  });
+}
+
+function renderBehavior() {
+  const fs = pool().filter(f => f.detail);
+  const el = $("behaviorRows");
+  el.replaceChildren();
+  if (!fs.length) return;
+  const aum = fs.reduce((s, f) => s + (f.value || 0), 0);
+  const cashAll = fs.reduce((s, f) => s + (f.detail.cash || 0), 0);
+  const posMean = fs.reduce((s, f) => s + f.detail.positions.length, 0) / fs.length;
+  const biggest = fs.flatMap(f => f.detail.positions.map(p => ({
+    t: p.ticker, w: f.value && p.market_value != null ? p.market_value / f.value * 100 : 0,
+  }))).sort((a, b) => b.w - a.w)[0];
+  // True inception, independent of the selected return window.
+  const oldest = fs.map(f => f.detail.created_at).filter(Boolean).sort()[0];
+  el.append(
+    srow("Cash across the book", aum ? (cashAll / aum * 100).toFixed(0) + "%" : "—"),
+    srow("Positions per portfolio", posMean.toFixed(1)),
+    srow("Largest single position", biggest ? `${biggest.t} · ${biggest.w.toFixed(1)}%` : "—"),
+    srow("Oldest book since", oldest ? new Date(oldest).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—"),
+  );
+}
+
+function renderRoster() {
+  const fs = pool().filter(f => f.ret != null).sort((a, b) => b.ret - a.ret);
+  const body = $("rosterBody");
+  $("retHead").textContent = state.retAbs ? "Return ($)" : "Return";
+  body.replaceChildren();
+  $("rosterEmpty").hidden = fs.length > 0;
+  $("rosterNote").textContent = fs.length
+    ? `All ${fs.length} portfolio${fs.length === 1 ? "" : "s"}, ranked by return · ${RANGE_LABEL[state.range]}` +
+      (state.cohort !== "All" ? ` · ${state.cohort.toLowerCase()} accounts` : "") +
+      (fs.some(f => f.isMine) ? " · default account highlighted" : "")
+    : "No portfolios in this cohort.";
+  fs.forEach((f, i) => {
+    const row = document.createElement("div");
+    row.className = "roster rrow";
+    row.style.cursor = "pointer";
+    row.title = `Open ${f.account} in the dashboard`;
+    row.addEventListener("click", () => {
+      const qs = new URLSearchParams({ account: f.account, portfolio: f.portfolio });
+      location.href = "/dashboard?" + qs.toString();
+    });
+    if (f.isMine) row.style.background = "#14120e";
+    const rank = document.createElement("div");
+    rank.style.cssText = "font-family:var(--mono);font-size:11.5px;color:var(--ink-5)";
+    rank.textContent = String(i + 1).padStart(2, "0");
+
+    const name = document.createElement("div");
+    name.className = "aname";
+    const isFav = state.favorites.has(favId(f));
+    const star = document.createElement("button");
+    star.type = "button";
+    star.className = "starbtn" + (isFav ? " on" : "");
+    star.textContent = isFav ? "★" : "☆";
+    star.title = isFav ? "Remove from favorites" : "Add to favorites";
+    star.addEventListener("click", e => { e.stopPropagation(); toggleFavorite(f); });
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    mark.style.background = f.isMine ? "var(--gold)" : f.ret >= 0 ? "#26463a" : "#4a2b26";
+    const nw = document.createElement("div");
+    nw.style.minWidth = "0";
+    const nm = document.createElement("div"); nm.className = "nm";
+    nm.textContent = f.portfolio;                        // untrusted → textContent
+    const sub = document.createElement("div"); sub.className = "sub";
+    sub.textContent = `${f.account} · ${f.kind === "AI" ? "AI-managed" : "human"}`;
+    nw.append(nm, sub);
+    name.append(star, mark, nw);
+
+    const cell = (txt, color, size) => {
+      const c = document.createElement("div");
+      c.className = "num";
+      c.textContent = txt;
+      if (color) c.style.color = color;
+      if (size) c.style.fontSize = size;
+      return c;
+    };
+    const spark = document.createElement("div");
+    spark.style.cssText = "display:flex;justify-content:flex-end;padding-left:14px";
+    const svg = svgEl("svg", { viewBox: "0 0 100 26", style: "width:100px;height:26px;display:block;overflow:visible" });
+    if (f.spark && f.spark.length > 1) {
+      const min = Math.min(...f.spark), max = Math.max(...f.spark), span = (max - min) || 1;
+      const line = svgEl("polyline", {
+        points: f.spark.map((v, k) => (k / (f.spark.length - 1) * 100).toFixed(1) + "," + (2 + (1 - (v - min) / span) * 22).toFixed(1)).join(" "),
+        pathLength: 1, fill: "none", stroke: f.ret >= 0 ? "var(--up)" : "var(--down)",
+        "stroke-width": 1.4, "stroke-linejoin": "round",
+      });
+      line.style.cssText = `stroke-dasharray:1;stroke-dashoffset:1;animation:draw 760ms ${120 + i * 60}ms cubic-bezier(0.22,0.61,0.36,1) forwards`;
+      svg.appendChild(line);
+    }
+    spark.appendChild(svg);
+
+    // Return cell toggles between % and absolute P/L on click
+    const retCell = cell(
+      state.retAbs
+        ? (f.pl >= 0 ? "+" : "−") + fmtMoney(Math.abs(f.pl))
+        : fmtPct(f.ret),
+      f.ret >= 0 ? "var(--up)" : "var(--down)", "13.5px");
+    retCell.style.cursor = "pointer";
+    retCell.title = state.retAbs ? "Show percentage return" : "Show absolute P/L";
+    retCell.addEventListener("click", e => { e.stopPropagation(); state.retAbs = !state.retAbs; renderRoster(); });
+
+    row.append(
+      rank, name,
+      retCell,
+      cell(f.alpha != null ? fmtPct(f.alpha) : "—", f.alpha == null ? null : f.alpha >= 0 ? "var(--up)" : "var(--down)"),
+      cell(f.dd != null ? f.dd.toFixed(1) + "%" : "—"),
+      cell(f.cashPct != null ? f.cashPct.toFixed(0) + "%" : "—"),
+      cell(fmtMoney(f.value, 0), "#cfd4d9"),
+      spark,
+    );
+    body.appendChild(row);
+  });
+}
+
+/* ---------------- wiring ---------------- */
+$("scopeSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.scope = b.dataset.s;
+  for (const x of $("scopeSeg").children) x.classList.toggle("on", x === b);
+  renderAll();
+});
+$("retHead").addEventListener("click", () => { state.retAbs = !state.retAbs; renderRoster(); });
+$("rangeSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || b.classList.contains("on")) return;
+  state.range = b.dataset.r;
+  for (const x of $("rangeSeg").children) x.classList.toggle("on", x === b);
+  applyRange();
+});
+$("cohortTabs").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.cohort = b.dataset.c;
+  for (const x of $("cohortTabs").children) x.classList.toggle("on", x === b);
+  renderAll();
+});
+
+function tickClock() {
+  $("asOf").textContent = "As of " + new Date().toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  }).replace(",", " ·");
+}
+
+(async function init() {
+  tickClock();
+  setInterval(tickClock, 30_000);
+  $("scopeLabel").textContent = "Loading fleet…";
+  $("rosterNote").textContent = "Loading portfolios…";
+  // Fleet first — it is the page. Market tiles trickle in through the
+  // throttle queue afterwards and can never delay the core numbers.
+  const fleet = loadFleet();
+  loadIndices();
+  loadSectors();
+  await fleet;
+  // refresh live numbers periodically (details cheap; perf server-cached)
+  setInterval(async () => {
+    await Promise.all(state.folios.map(f => refreshFolio(f, false)));
+    renderAll();
+  }, 120_000);
+  setInterval(loadSectors, 300_000);
+  setInterval(loadIndices, 300_000);
+})();
+</script>
+</body>
+</html>
