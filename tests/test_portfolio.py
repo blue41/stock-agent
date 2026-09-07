@@ -1089,3 +1089,52 @@ def test_realized_trade_quality_degenerate(session):
     assert only_wins.payoff_ratio is None                   # no loss to divide by
     assert only_wins.largest_loss is None
     assert only_wins.median_holding_days_losses is None
+
+
+def test_api_context_reports_the_whole_fleet(tmp_path, monkeypatch):
+    """/api/context is what an outside agent (the LINE bot) reads, so its shape
+    is a contract: accounts → portfolios → positions, plus fleet totals."""
+    from fastapi.testclient import TestClient
+
+    from stock_agent.data.market import Quote
+    from stock_agent.db import session as db_session
+    from stock_agent.db.models import TradeSide
+    from stock_agent.web import app as web
+
+    monkeypatch.setenv("STOCK_AGENT_DB", str(tmp_path / "ctx.db"))
+    monkeypatch.setattr(db_session, "_engine", None)
+    monkeypatch.setattr(db_session, "_SessionLocal", None)
+    # No network in tests: every price the endpoint asks for comes from here.
+    monkeypatch.setattr(
+        web,
+        "cached_quote",
+        lambda t: Quote(ticker=t, name=t, price=120.0, currency="USD",
+                        previous_close=100.0, as_of=None),
+    )
+
+    db_session.init_engine()
+    with db_session.get_session() as s:
+        service.ensure_base_accounts(s)
+        p = service.create_portfolio(s, "ctx", 1000.0, account=service.get_default_account(s))
+        service.execute_trade(s, p, "AAPL", TradeSide.BUY, 2, price=100.0, note="why not")
+
+    body = TestClient(web.app).get("/api/context?trades=5").json()
+
+    folio = next(
+        f for a in body["accounts"] for f in a["portfolios"] if f["name"] == "ctx"
+    )
+    assert folio["cash"] == 800.0
+    assert folio["positions"][0] == {
+        "ticker": "AAPL", "quantity": 2.0, "avg_cost": 100.0, "price": 120.0,
+        "previous_close": 100.0, "market_value": 240.0,
+        "unrealized_pl": 40.0, "unrealized_pl_pct": 20.0,
+    }
+    assert folio["total_value"] == 1040.0
+    # The AI trader's rationale is the field that makes trades worth reporting.
+    assert folio["recent_trades"][0]["note"] == "why not"
+    assert folio["pending_orders"] == []
+
+    # AI Fund (100k, untouched) + ctx → fleet totals span every account.
+    assert body["fleet"]["total_value"] == 101040.0
+    assert body["fleet"]["total_pl"] == 40.0
+    assert body["market"]["market_timezone"] == "America/New_York"
