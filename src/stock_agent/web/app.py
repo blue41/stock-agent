@@ -329,6 +329,76 @@ def create_portfolio(body: CreatePortfolio) -> dict:
         return {"name": p.name, "cash": body.cash, "account": body.account}
 
 
+def _portfolio_snapshot(p) -> dict:
+    """Cash, live-valued positions, and totals for one portfolio.
+
+    Shared by /api/portfolios/{name} and the fleet-wide /api/context so both
+    describe a portfolio the same way.
+    """
+    cash = service.cash_balance(p)
+    rows = []
+    holdings = 0.0
+    held = service.positions(p)
+
+    # Warm the quote cache for all positions concurrently: a cold cache
+    # otherwise serializes one upstream call per ticker, which is the
+    # difference between a snappy and a multi-second portfolio load.
+    def _try_quote(t: str) -> Quote | None:
+        try:
+            return cached_quote(t)
+        except MarketDataError:
+            return None
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    quotes: dict[str, Quote | None] = {}
+    if held:
+        with ThreadPoolExecutor(max_workers=min(8, len(held))) as ex:
+            tickers = [pos.ticker for pos in held]
+            quotes = dict(zip(tickers, ex.map(_try_quote, tickers)))
+
+    for pos in held:
+        price = prev_close = None
+        q = quotes.get(pos.ticker)
+        if q is not None:
+            if q.price is not None and math.isfinite(q.price):
+                price = q.price
+            prev_close = q.previous_close
+        mkt = pos.quantity * price if price is not None else None
+        if mkt is not None:
+            holdings += mkt
+        rows.append(
+            {
+                "ticker": pos.ticker,
+                "quantity": pos.quantity,
+                "avg_cost": pos.avg_cost,
+                "price": price,
+                "previous_close": prev_close,
+                "market_value": mkt,
+                "unrealized_pl": (mkt - pos.cost_basis) if mkt is not None else None,
+                "unrealized_pl_pct": (
+                    (mkt - pos.cost_basis) / pos.cost_basis * 100
+                    if mkt is not None and pos.cost_basis
+                    else None
+                ),
+            }
+        )
+    total = cash + holdings
+    return {
+        "name": p.name,
+        "cash": cash,
+        "holdings_value": holdings,
+        "total_value": total,
+        "initial_cash": p.initial_cash,
+        "total_pl": total - p.initial_cash,
+        "total_pl_pct": (
+            (total - p.initial_cash) / p.initial_cash * 100 if p.initial_cash else None
+        ),
+        "created_at": service._aware(p.created_at).isoformat(),
+        "positions": rows,
+    }
+
+
 @app.get("/api/portfolios/{name}")
 def portfolio_detail(name: str) -> dict:
     """Cash, live-valued positions, and totals for one portfolio."""
@@ -337,69 +407,7 @@ def portfolio_detail(name: str) -> dict:
             p = service.get_portfolio(s, name)
         except service.PortfolioError as exc:
             raise HTTPException(404, str(exc))
-
-        cash = service.cash_balance(p)
-        rows = []
-        holdings = 0.0
-        held = service.positions(p)
-
-        # Warm the quote cache for all positions concurrently: a cold cache
-        # otherwise serializes one upstream call per ticker, which is the
-        # difference between a snappy and a multi-second portfolio load.
-        def _try_quote(t: str) -> Quote | None:
-            try:
-                return cached_quote(t)
-            except MarketDataError:
-                return None
-
-        from concurrent.futures import ThreadPoolExecutor
-
-        quotes: dict[str, Quote | None] = {}
-        if held:
-            with ThreadPoolExecutor(max_workers=min(8, len(held))) as ex:
-                tickers = [pos.ticker for pos in held]
-                quotes = dict(zip(tickers, ex.map(_try_quote, tickers)))
-
-        for pos in held:
-            price = prev_close = None
-            q = quotes.get(pos.ticker)
-            if q is not None:
-                if q.price is not None and math.isfinite(q.price):
-                    price = q.price
-                prev_close = q.previous_close
-            mkt = pos.quantity * price if price is not None else None
-            if mkt is not None:
-                holdings += mkt
-            rows.append(
-                {
-                    "ticker": pos.ticker,
-                    "quantity": pos.quantity,
-                    "avg_cost": pos.avg_cost,
-                    "price": price,
-                    "previous_close": prev_close,
-                    "market_value": mkt,
-                    "unrealized_pl": (mkt - pos.cost_basis) if mkt is not None else None,
-                    "unrealized_pl_pct": (
-                        (mkt - pos.cost_basis) / pos.cost_basis * 100
-                        if mkt is not None and pos.cost_basis
-                        else None
-                    ),
-                }
-            )
-        total = cash + holdings
-        return {
-            "name": p.name,
-            "cash": cash,
-            "holdings_value": holdings,
-            "total_value": total,
-            "initial_cash": p.initial_cash,
-            "total_pl": total - p.initial_cash,
-            "total_pl_pct": (
-                (total - p.initial_cash) / p.initial_cash * 100 if p.initial_cash else None
-            ),
-            "created_at": service._aware(p.created_at).isoformat(),
-            "positions": rows,
-        }
+        return _portfolio_snapshot(p)
 
 
 @app.post("/api/trade")
@@ -1084,3 +1092,91 @@ def ai_trades(limit: int = 20, fund: str | None = None) -> list[dict]:
             }
             for t in trades
         ]
+
+
+# --------------------------------------------------------------------------- #
+# One-call context for external assistants
+# --------------------------------------------------------------------------- #
+@app.get("/api/context")
+def context(trades: int = 10) -> dict:
+    """The whole simulator in one response: every account, its portfolios with
+    live-valued positions, queued orders, recent trades, and market state.
+
+    The dashboard assembles this view from a dozen polled endpoints, which is
+    right for a page that re-renders every three seconds and wrong for a chat
+    assistant that needs the current picture in a single round-trip before it
+    can answer "how is the fund doing?".
+
+    Open, like the other observability reads: everything here is already on the
+    public dashboard. Tokens guard *writes* and journal reads, not totals.
+    """
+    trades = max(0, min(trades, 50))
+    cfg = load_config()
+    zone = cfg.tzinfo
+
+    with get_session() as s:
+        accounts: list[dict] = []
+        fleet_value = 0.0
+        fleet_initial = 0.0
+
+        for a in service.list_accounts(s):
+            folios = []
+            for p in service.list_portfolios(s, account=a):
+                snap = _portfolio_snapshot(p)
+                snap["pending_orders"] = [
+                    {
+                        "id": o.id,
+                        "ticker": o.ticker,
+                        "side": o.side.value,
+                        "quantity": o.quantity,
+                        "created_at": service._aware(o.created_at).isoformat(),
+                    }
+                    for o in service.list_pending_orders(s, p)
+                ]
+                recent = sorted(p.trades, key=lambda t: t.executed_at, reverse=True)
+                snap["recent_trades"] = [
+                    {
+                        "ticker": t.ticker,
+                        "side": t.side.value,
+                        "quantity": t.quantity,
+                        "price": t.price,
+                        # The AI trader's rationale lives here — the single most
+                        # useful field when explaining what the fund has been up to.
+                        "note": t.note,
+                        "executed_at": service._aware(t.executed_at).isoformat(),
+                    }
+                    for t in recent[:trades]
+                ]
+                snap["trade_count"] = len(p.trades)
+                folios.append(snap)
+                fleet_value += snap["total_value"]
+                fleet_initial += snap["initial_cash"]
+
+            accounts.append(
+                {
+                    "name": a.name,
+                    "kind": a.kind.value,
+                    "is_default": bool(a.is_default),
+                    "token_required": bool(a.api_token_hash),
+                    "portfolios": folios,
+                }
+            )
+
+    return {
+        "generated_at": datetime.now(zone).isoformat(),
+        "timezone": str(zone),
+        "market": market_status(),
+        "accounts": accounts,
+        "fleet": {
+            "total_value": fleet_value,
+            "initial_cash": fleet_initial,
+            "total_pl": fleet_value - fleet_initial,
+            "total_pl_pct": (
+                (fleet_value - fleet_initial) / fleet_initial * 100 if fleet_initial else None
+            ),
+        },
+        "disclaimer": (
+            "Paper trading on real market data. Virtual money only — no real "
+            "orders are ever placed, and nothing here is investment advice."
+        ),
+    }
