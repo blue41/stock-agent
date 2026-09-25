@@ -83,6 +83,13 @@ web/app.py (FastAPI + background loops)   cli.py (Typer)
   `service.timeline()`, never duplicated into the journal. Digests
   (`ai/summarizer.py`) are stored on the entry; a skip sentinel marks entries
   too short to summarize.
+- **`/api/context` is the one-call view for outside agents** (the companion
+  LINE bot uses it): accounts → portfolios → positions/orders/recent trades,
+  plus fleet totals and market state. It shares `_portfolio_snapshot()` with
+  `/api/portfolios/{name}`, so a change to how a portfolio is reported lands
+  in both — keep it that way rather than growing a second shape. Open and
+  read-only, like the other observability reads; nothing in it is absent from
+  the public dashboard.
 
 ### Auth model (opt-in tokens, deliberate asymmetry)
 

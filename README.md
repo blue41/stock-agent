@@ -38,6 +38,27 @@ There is also a native iOS client in [`ios/`](ios/README.md): a SwiftUI app that
 talks to the same server (portfolios, live positions, performance chart, journals;
 read-only for now).
 
+### One-call context for external assistants
+
+```bash
+curl localhost:8642/api/context | jq .
+```
+
+`GET /api/context` returns the whole simulator in one response: every account,
+its portfolios with live-valued positions, queued orders, recent trades with
+the AI trader's rationale, fleet totals, and market state. The dashboard
+assembles that view from a dozen polled endpoints, which is right for a page
+that re-renders every three seconds and wrong for a chat assistant that needs
+the current picture before it can answer "how is the fund doing?".
+
+Read-only and open, like the other observability endpoints — everything in it
+is already on the public dashboard; tokens gate writes and journal reads.
+`?trades=N` sets how many recent trades come back per portfolio (default 10,
+max 50).
+
+The companion [line-bot](https://github.com/blue41/line-bot) repo consumes
+this to answer @-mentions in LINE from your phone.
+
 ## CLI
 
 ```bash
