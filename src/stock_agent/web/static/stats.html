@@ -66,7 +66,7 @@
   .h2sub { font-size: 11.5px; color: var(--ink-4); }
   .card { border: 1px solid var(--line); border-radius: 3px; background: var(--panel); }
 
-  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin-top: 20px; background: var(--line); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; margin-top: 20px; background: var(--line); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
   .kpi { background: var(--panel); padding: 22px 22px 20px; animation: fadeUp 560ms both; }
   .kpi .v { font-family: var(--mono); font-weight: 300; font-size: 40px; line-height: 1; letter-spacing: -0.03em; margin-top: 14px; }
   .kpi .s { font-size: 11.5px; color: var(--ink-4); margin-top: 9px; line-height: 1.5; }
@@ -136,6 +136,7 @@
     .sp { grid-template-columns: minmax(0, 1fr); }
     .idxgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
     header.top { padding: 0 20px; }
     .wrap { padding-left: 20px; padding-right: 20px; }
   }
@@ -322,6 +323,7 @@
 const $ = id => document.getElementById(id);
 const fmtMoney = (x, dp) => x == null ? "—"
   : "$" + x.toLocaleString("en-US", { minimumFractionDigits: dp ?? 2, maximumFractionDigits: dp ?? 2 });
+const fmtSignedMoney = (x, dp) => x == null ? "—" : (x >= 0 ? "+" : "−") + fmtMoney(Math.abs(x), dp);
 const fmtPct = (x, dp) => x == null ? "—" : (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(dp ?? 2) + "%";
 const SVGNS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs) => {
@@ -605,11 +607,16 @@ function renderKpis() {
   const ddRows = fs.filter(f => f.dd != null);
   const meanDD = ddRows.length ? ddRows.reduce((s, f) => s + f.dd, 0) / ddRows.length : null;
   const aum = fs.reduce((s, f) => s + (f.value || 0), 0);
+  const pl = fs.reduce((s, f) => s + (f.pl || 0), 0);
   const spyMed = median(withSpy.map(f => f.spyRet));
 
   el.appendChild(kpiCell(isFleet ? "Median return" : "Total return", fmtPct(med),
     med >= 0 ? "var(--up)" : "var(--down)",
     spyMed != null ? `SPY returned ${fmtPct(spyMed)} over the same window` : `vs deposits, ${RANGE_LABEL[state.range]}`, "0ms"));
+  el.appendChild(kpiCell(isFleet ? "Total gain / loss" : "Gain / loss", fmtSignedMoney(pl, 0),
+    pl >= 0 ? "var(--up)" : "var(--down)",
+    isFleet ? `Summed across ${fs.length} portfolio${fs.length === 1 ? "" : "s"}, ${RANGE_LABEL[state.range]}`
+            : `Dollar P/L, ${RANGE_LABEL[state.range]}`, "35ms"));
   el.appendChild(kpiCell("Beat the index",
     isFleet ? (withSpy.length ? `${Math.round(beat / withSpy.length * 100)}%` : "—")
             : (withSpy.length ? (withSpy[0].alpha > 0 ? "Yes" : "No") : "—"),
