@@ -1138,3 +1138,81 @@ def test_api_context_reports_the_whole_fleet(tmp_path, monkeypatch):
     assert body["fleet"]["total_value"] == 101040.0
     assert body["fleet"]["total_pl"] == 40.0
     assert body["market"]["market_timezone"] == "America/New_York"
+
+
+# --------------------------------------------------------------------------- #
+# Trade rationale: attached to the fill, on every write path
+# --------------------------------------------------------------------------- #
+def test_trade_request_accepts_and_normalises_note():
+    from stock_agent.web.app import TradeRequest
+
+    r = TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1, note="  earnings beat  ")
+    assert r.note == "earnings beat"                      # trimmed
+    for blank in ("", "   ", None):
+        r = TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1, note=blank)
+        assert r.note is None                             # never store an empty string
+    assert TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1).note is None
+
+
+def test_trade_request_rejects_unknown_fields_and_oversized_note():
+    """Extras must 422, not vanish — a dropped field is how the note went
+    missing on 36/36 trades without anyone noticing."""
+    import pydantic
+
+    from stock_agent.web.app import TradeRequest
+
+    with pytest.raises(pydantic.ValidationError, match="extra"):
+        TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1, notes="typo")
+    with pytest.raises(pydantic.ValidationError):
+        TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1, note="x" * 501)
+    assert TradeRequest(portfolio="p", ticker="AAPL", side="BUY", quantity=1, note="x" * 500).note
+
+
+def test_place_order_note_lands_on_immediate_fill(session, monkeypatch):
+    from stock_agent.portfolio import service as svc
+
+    class Q:
+        price = 100.0
+    monkeypatch.setattr(svc, "get_quote", lambda t: Q())
+
+    p = service.create_portfolio(session, "note-open", 10_000)
+    t = service.place_order(
+        session, p, "NVDA", TradeSide.BUY, 1, note="momentum entry", market_open=True
+    )
+    assert t.note == "momentum entry"
+    assert p.trades[-1].note == "momentum entry"          # persisted on the ledger row
+
+
+def test_place_order_note_survives_the_queue(session, monkeypatch):
+    """After-hours orders park in PendingOrder; the reason must ride along and
+    end up on the Trade the open produces — that is the path the funds hit."""
+    from stock_agent.db.models import OrderStatus
+    from stock_agent.portfolio import service as svc
+
+    class Q:
+        price = 50.0
+    monkeypatch.setattr(svc, "get_quote", lambda t: Q())
+
+    p = service.create_portfolio(session, "note-queued", 10_000)
+    o = service.place_order(
+        session, p, "AAPL", TradeSide.BUY, 4, note="pre-market thesis", market_open=False
+    )
+    assert o.note == "pre-market thesis"
+
+    done = service.process_pending_orders(session, market_open=True)
+    assert [x.status for x in done] == [OrderStatus.FILLED]
+    filled = [t for t in p.trades if t.ticker == "AAPL"]
+    assert len(filled) == 1 and filled[0].note == "pre-market thesis"
+
+
+def test_place_order_without_note_stays_null(session, monkeypatch):
+    """No rationale given → NULL, not ''. Keeps the audit distinction intact."""
+    from stock_agent.portfolio import service as svc
+
+    class Q:
+        price = 10.0
+    monkeypatch.setattr(svc, "get_quote", lambda t: Q())
+
+    p = service.create_portfolio(session, "note-null", 1_000)
+    t = service.place_order(session, p, "MSFT", TradeSide.BUY, 1, market_open=True)
+    assert t.note is None
