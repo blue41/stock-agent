@@ -12,8 +12,10 @@ venv/
 .env
 
 # Local ops state — notify_config.json holds the LINE bot's API key, the
-# recipients and the current tunnel URL; it stays on this Mac.
+# recipients and the current tunnel URL; fund_tokens.json holds the funds'
+# account tokens. Both stay on this Mac.
 ops/notify_config.json
+ops/fund_tokens.json
 ops/.notify_alert_state.json
 ops/*.tmp
 ops/*.log
