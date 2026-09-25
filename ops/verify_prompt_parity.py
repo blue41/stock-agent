@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Did every scheduled ai-trading prompt get every change?
+
+"All five updated" is not quite the right claim: two changes are deliberately
+fund-specific (the retro condense helper, and the AI Fund's level-registry
+bootstrap). This tabulates every change against every fund and marks an expected
+exception as PASS only where it is expected, so real drift cannot hide behind
+"that one is different on purpose".
+
+Exit 1 on any drift.
+"""
+import glob, os, sys
+
+SCHED = glob.glob(os.path.expanduser("~/Documents/Documents*-*Mac/Claude/Scheduled"))[0]
+FUNDS = {"ai-trading": "ai", "ai-trading-steady": "steady", "ai-trading-cruise": "cruise",
+         "ai-trading-bold": "bold", "ai-trading-rocket": "rocket"}
+
+# (label, predicate(text, key) -> bool, applies_to)  applies_to: None = all funds
+CHECKS = [
+    ("STEP 1 one-call context",      lambda t, k: "STEP 1 — ONE-CALL ROUND CONTEXT" in t, None),
+    ("  ...with its own fund key",   lambda t, k: ("round_context.py %s " % k) in t, None),
+    ("STEP 2 remaining context",     lambda t, k: "STEP 2 — REMAINING CONTEXT" in t, None),
+    ("STEP E one-call notify",       lambda t, k: ("notify.py %s " % k) in t, None),
+    ("history.py escape hatch",      lambda t, k: ("history.py %s " % k) in t, None),
+    ("never-skip-a-check rule",      lambda t, k: "NEVER let a thin digest" in t, None),
+    ("connector output discipline",  lambda t, k: "CONNECTOR OUTPUT DISCIPLINE" in t, None),
+    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t, None),
+    ("retro --tldr args",            lambda t, k: "--tldr 12" in t, None),
+    # 2026-09-24: the email fallback SENDS via Gmail (drafts sat unsent Sep 22-23),
+    # and only when notify.py confirms Mail did not deliver.
+    ("Gmail fallback sends, not drafts", lambda t, k: "Gmail connector send_message" in t
+                                                  and "FALLBACK: Gmail connector create_draft" not in t, None),
+    ("fallback keyed to notify.py line", lambda t, k: "EMAIL FALLBACK NEEDED" in t, None),
+    ("no improvised probe emails",       lambda t, k: "never send test, probe or diagnostic emails" in t, None),
+    ("zh URL via notify_config",     lambda t, k: "notify_config.json" in t, None),
+    ("no inline ngrok URL",          lambda t, k: "ngrok-free.app" not in t, None),
+    ("404 = dead tunnel wording",    lambda t, k: "TUNNEL IS OFFLINE" in t, None),
+    # deliberately fund-specific
+    ("retro calls condense_memory",  lambda t, k: "condense_memory.py %s " % k in t,
+     ["steady", "cruise", "bold", "rocket"]),
+    ("ai: condense EXCEPTION",       lambda t, k: "EXCEPTION FOR THIS FUND" in t, ["ai"]),
+    ("ai: level registry bootstrap", lambda t, k: "Level registry (AI Fund)" in t, ["ai"]),
+    ("ai: no-invented-level rule",   lambda t, k: "NEVER invent a level to fill a blank" in t, ["ai"]),
+    # things that must be GONE
+    ("no stale journal curl",        lambda t, k: "Read the latest journal entries:" not in t, None),
+    ("no stale mark-the-book",       lambda t, k: "Mark the book:" not in t, None),
+    ("no stale mail osascript",      lambda t, k: "tell m to send" not in t, None),
+]
+
+texts = {}
+for task, key in FUNDS.items():
+    p = os.path.join(SCHED, task, "SKILL.md")
+    texts[key] = open(p, encoding="utf-8").read() if os.path.exists(p) else None
+
+order = ["ai", "steady", "cruise", "bold", "rocket"]
+print("%-32s %s" % ("change", "  ".join("%-7s" % k for k in order)))
+print("-" * 32 + "  " + "-" * (9 * len(order)))
+drift = 0
+for label, pred, applies in CHECKS:
+    cells = []
+    for k in order:
+        t = texts.get(k)
+        if t is None:
+            cells.append("MISSING")
+            drift += 1
+            continue
+        expected = (applies is None) or (k in applies)
+        got = pred(t, k)
+        if expected and got:
+            cells.append("yes")
+        elif not expected and not got:
+            cells.append("n/a")
+        elif not expected and got:
+            cells.append("EXTRA")
+            drift += 1
+        else:
+            cells.append("MISSING")
+            drift += 1
+    print("%-32s %s" % (label, "  ".join("%-7s" % c for c in cells)))
+
+print("\nlegend: yes = present as intended | n/a = intentionally not applicable | "
+      "MISSING/EXTRA = drift")
+print("drift: %d" % drift)
+sys.exit(1 if drift else 0)
