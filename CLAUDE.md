@@ -133,6 +133,16 @@ tooltip included); `state.detail` is updated by 3s REST polling *and* WS ticks
 (`onTick` drops ticks older than 2 minutes so stale pushes can't overwrite
 fresher REST data); per-account tokens live in `localStorage.acctTokens`.
 
+### iOS client
+
+`ios/` holds a SwiftUI app (`StockAgent.xcodeproj`) whose logic lives in the
+`ios/Packages/StockAgentKit` package so it builds and tests on macOS with
+`swift test` (no Xcode needed). It is a read-only REST + WebSocket client of
+the same API: Codable models mirror `web/app.py` payloads (snake_case → camelCase),
+tokens go in the Keychain, and `PriceStream` applies the same 2-minute tick
+freshness cap as the web dashboard. Keep it read-only unless trading is added
+through `POST /api/trade` with the per-account token.
+
 ## Environment (.env, all optional)
 
 `ANTHROPIC_API_KEY` (all AI features) · `STOCK_AGENT_MODEL` ·
