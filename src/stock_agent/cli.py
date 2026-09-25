@@ -424,9 +424,10 @@ def buy(
     ticker: str,
     quantity: float,
     price: float = typer.Option(None, help="Override execution price (default: live market)."),
+    note: str = typer.Option(None, "--note", help="Why this trade was made (stored on the fill)."),
 ):
     """Buy shares in a portfolio at real market price (simulated)."""
-    _trade(portfolio, ticker, quantity, TradeSide.BUY, price)
+    _trade(portfolio, ticker, quantity, TradeSide.BUY, price, note)
 
 
 @app.command()
@@ -435,22 +436,33 @@ def sell(
     ticker: str,
     quantity: float,
     price: float = typer.Option(None, help="Override execution price (default: live market)."),
+    note: str = typer.Option(None, "--note", help="Why this trade was made (stored on the fill)."),
 ):
     """Sell shares from a portfolio at real market price (simulated)."""
-    _trade(portfolio, ticker, quantity, TradeSide.SELL, price)
+    _trade(portfolio, ticker, quantity, TradeSide.SELL, price, note)
 
 
-def _trade(portfolio: str, ticker: str, quantity: float, side: TradeSide, price: float | None):
+def _trade(
+    portfolio: str,
+    ticker: str,
+    quantity: float,
+    side: TradeSide,
+    price: float | None,
+    note: str | None = None,
+):
     from .db.models import PendingOrder
 
+    note = (note or "").strip() or None
     init_engine()
     with get_session() as s:
         try:
             p = service.get_portfolio(s, portfolio)
             if price is not None:  # explicit price → execute immediately at it
-                result = service.execute_trade(s, p, ticker, side, quantity, price=price)
+                result = service.execute_trade(
+                    s, p, ticker, side, quantity, price=price, note=note
+                )
             else:  # market order → queue when the market is closed
-                result = service.place_order(s, p, ticker, side, quantity)
+                result = service.place_order(s, p, ticker, side, quantity, note=note)
         except (service.PortfolioError,) as exc:
             console.print(f"[red]{exc}[/red]")
             raise typer.Exit(1)
