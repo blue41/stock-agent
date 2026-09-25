@@ -19,7 +19,7 @@ from threading import Lock
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import load_config
 from ..data.market import MarketDataError, Quote, get_quote
@@ -213,10 +213,23 @@ class CreateJournalNote(BaseModel):
 
 
 class TradeRequest(BaseModel):
+    # Unknown keys are an error, not silently dropped: a misspelt or misplaced
+    # field (this bit us with "note") must fail loudly with a 422.
+    model_config = ConfigDict(extra="forbid")
+
     portfolio: str
     ticker: str
     side: str  # "BUY" | "SELL"
     quantity: float = Field(gt=0)
+    # Why the trade was made. Stored on the trade row (Trade.note, 500 chars)
+    # so the rationale is joined to the fill, not just narrated in the journal.
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def _blank_note_is_none(cls, v: str | None) -> str | None:
+        v = (v or "").strip()
+        return v or None
 
 
 class AnalyzeRequest(BaseModel):
@@ -431,7 +444,9 @@ def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
         if p.account:
             _require_account_auth(s, p.account, authorization)
         try:
-            result = service.place_order(s, p, body.ticker, side, body.quantity)
+            result = service.place_order(
+                s, p, body.ticker, side, body.quantity, note=body.note
+            )
         except service.PortfolioError as exc:
             raise HTTPException(400, str(exc))
         except MarketDataError as exc:
@@ -444,6 +459,7 @@ def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
                 "ticker": result.ticker,
                 "side": result.side.value,
                 "quantity": result.quantity,
+                "note": result.note,
                 "cash": service.cash_balance(p),
             }
         return {
@@ -452,6 +468,7 @@ def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
             "side": result.side.value,
             "quantity": result.quantity,
             "price": result.price,
+            "note": result.note,
             "cash": service.cash_balance(p),
         }
 
