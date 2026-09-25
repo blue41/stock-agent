@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""One-call round context for the AI fund scheduled tasks.
+
+Replaces the per-round sequence of separate curl calls (status, portfolio,
+journal, quotes) with a single invocation that prints a compact digest.
+Designed to be called once per round over osascript:
+
+    do shell script "python3 $HOME/dev/stock-agent/ops/round_context.py bold --conc 25 --dd 20"
+
+Everything it prints is meant to be read directly into the round's reasoning;
+it deliberately does NOT dump raw API JSON.
+"""
+import argparse, datetime, json, os, subprocess, sys, time, urllib.parse, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+BASE = "http://127.0.0.1:8642"
+START_CMD = "cd $HOME/dev/stock-agent && nohup .venv/bin/uvicorn stock_agent.web.app:app --port 8642 > /tmp/stock-agent-dashboard.log 2>&1 &"
+
+# Per-fund account tokens (sa_...) live in fund_tokens.json beside this file,
+# which is gitignored - the plaintext is shown once by `stock-agent token issue`
+# and must never be committed. Shape: {"ai": "sa_...", "steady": "sa_...", ...}
+TOKENS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fund_tokens.json")
+
+
+def load_fund_tokens():
+    try:
+        with open(TOKENS_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        sys.exit("cannot read fund tokens from %s (%s) - create it as "
+                 '{"<fund>": "sa_..."} from `stock-agent token issue`' % (TOKENS_PATH, e))
+
+
+_TOKENS = load_fund_tokens()
+
+FUNDS = {
+    "ai":     ("AI Fund",        "AI Trader",        _TOKENS.get("ai")),
+    "steady": ("Steady AI Fund", "Steady AI Trader", _TOKENS.get("steady")),
+    "cruise": ("Cruise AI Fund", "Cruise AI Trader", _TOKENS.get("cruise")),
+    "bold":   ("Bold AI Fund",   "Bold AI Trader",   _TOKENS.get("bold")),
+    "rocket": ("Rocket AI Fund", "Rocket AI Trader", _TOKENS.get("rocket")),
+}
+
+# NYSE full-day closures. REFRESH EACH YEAR - if the current year is absent the
+# script says so rather than silently assuming the market is open.
+HOLIDAYS = {
+    2026: {"01-01", "01-19", "02-16", "04-03", "05-25", "06-19", "09-07", "11-26", "12-25"},
+    2027: {"01-01", "01-18", "02-15", "03-26", "05-31", "06-18", "09-06", "11-25", "12-24"},
+}
+
+# 1:00 p.m. ET early closes. These are NOT holidays - the market trades a half
+# session, so the trading window ends at 13:00 and the wrap/retro move up with it.
+# Verified against nyse.com/markets/hours-calendars and the ICE NYSE calendar
+# announcement. Note July 3 2026 and July 5 2027 are early closes, NOT closures.
+EARLY_CLOSE = {
+    2026: {"07-03", "11-27", "12-24"},
+    2027: {"07-05", "11-26", "12-23"},
+}
+
+
+def get(path, token=None, timeout=12):
+    req = urllib.request.Request(BASE + path)
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def ensure_server():
+    for attempt in range(2):
+        try:
+            get("/api/ai/status", timeout=5)
+            return True
+        except Exception:
+            if attempt == 0:
+                subprocess.run(["/bin/bash", "-lc", START_CMD], capture_output=True)
+                time.sleep(3)
+    return False
+
+
+def tldr_of(body):
+    i = (body or "").upper().rfind("TL;DR")
+    return "" if i < 0 else body[i:].strip()
+
+
+def money(x):
+    return "{:,.2f}".format(x)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("fund", choices=sorted(FUNDS))
+    ap.add_argument("--conc", type=float, default=20.0, help="CONCENTRATION_FLAG_PCT for the active profile")
+    ap.add_argument("--dd", type=float, default=15.0, help="DRAWDOWN_TRIGGER_PCT for the active profile")
+    ap.add_argument("--journal", type=int, default=8, help="how many journal entries to scan")
+    ap.add_argument("--tldr", type=int, default=6,
+                    help="how many recent note entries to show a TL;DR for "
+                         "(the DAILY RETRO round should raise this with --journal)")
+    ap.add_argument("--dedupe-min", type=int, default=15)
+    ap.add_argument("--as-of", help="testing only: pretend it is this ET moment, "
+                    "format \"YYYY-MM-DD HH:MM Day\" (e.g. \"2026-11-27 14:00 Fri\")")
+    ap.add_argument("--ignore-gate", action="store_true",
+                    help="testing only: report the closed-market verdict but keep going")
+    a = ap.parse_args()
+
+    portfolio, account, token = FUNDS[a.fund]
+    out = []
+    w = out.append
+
+    # ---- STEP 0 gate -------------------------------------------------------
+    et = a.as_of or subprocess.run(
+        ["/bin/bash", "-lc", 'TZ=America/New_York date "+%Y-%m-%d %H:%M %a"'],
+        capture_output=True, text=True).stdout.strip()
+    date_s, time_s, dow = et.split()
+    year = int(date_s[:4])
+    mmdd = date_s[5:]
+    hhmm = time_s
+    minutes = int(hhmm[:2]) * 60 + int(hhmm[3:5])
+
+    w("ET NOW: %s %s (%s)" % (date_s, hhmm, dow))
+
+    # ---- MEMORY FILE -------------------------------------------------------
+    # Resolved here so no round ever has to search for it. Rounds were burning
+    # 3-5 extra shell turns on Glob/find sweeps of the mounted folders, which do
+    # not contain the file at all - it lives in the Cowork space memory dir.
+    try:
+        import memfile
+        _mf, _warn = memfile.resolve(a.fund, verbose=False)
+        w("MEMORY FILE (already resolved - use this exact path, do NOT search for it):")
+        w("  " + _mf)
+        for _wn in _warn:
+            w("  WARNING: " + _wn.replace("\n", "\n  "))
+    except Exception as _exc:
+        w("MEMORY FILE: could not resolve (%s: %s) - fall back to "
+          "python3 ~/dev/stock-agent/ops/memfile.py %s" % (type(_exc).__name__, _exc, a.fund))
+    if year not in HOLIDAYS or year not in EARLY_CLOSE:
+        w("GATE: HOLIDAY LIST MISSING for %d - refresh ops/round_context.py before trusting this gate" % year)
+    closed = dow in ("Sat", "Sun") or mmdd in HOLIDAYS.get(year, set())
+    if closed:
+        why = "weekend" if dow in ("Sat", "Sun") else "NYSE holiday"
+        w("GATE: MARKET CLOSED (%s) -> output 'skipped: market closed' and STOP. Nothing else in this file matters." % why)
+        if not a.ignore_gate:
+            print("\n".join(out))
+            return
+
+    if not ensure_server():
+        w("GATE: PLATFORM UNREACHABLE after restart attempt -> output 'skipped: platform unreachable' and STOP.")
+        print("\n".join(out))
+        return
+
+    # ---- journal -----------------------------------------------------------
+    q = urllib.parse.urlencode({"account": account, "limit": a.journal})
+    entries = get("/api/journal?" + q, token)
+    notes = [e for e in entries if (e.get("kind") or "") != "trade"]
+    todays = [e for e in entries if (e.get("at") or "").startswith(date_s)]
+    titles_today = " | ".join((e.get("title") or "")[:60] for e in todays) or "(none yet)"
+
+    def posted(word):
+        return any(word in (e.get("title") or "").lower() for e in todays)
+
+    brief_done, wrap_done, retro_done = posted("pre-market brief"), posted("post-close wrap"), posted("daily retro")
+
+    early = mmdd in EARLY_CLOSE.get(year, set())
+    close_min = 13 * 60 if early else 16 * 60
+    retro_min = close_min + 30
+    if early:
+        w("GATE: EARLY CLOSE TODAY - the session ends 13:00 ET. Do not trade after it; "
+          "the wrap is due from 13:00 and the retro from 13:30.")
+    if minutes < 9 * 60:
+        rtype = "SKIP (before PREMARKET_WINDOW_ET)"
+    elif minutes < 9 * 60 + 30:
+        rtype = "PRE-MARKET BRIEF" if not brief_done else "SKIP (brief already posted)"
+    elif minutes < close_min:
+        rtype = "TRADING ROUND"
+    elif not wrap_done:
+        rtype = "POST-CLOSE WRAP"
+    elif minutes >= retro_min and not retro_done:
+        rtype = "DAILY RETRO"
+    elif minutes >= retro_min:
+        rtype = "SKIP (retro already posted)"
+    else:
+        rtype = "SKIP (retro window not yet reached)"
+    w("GATE: ROUND TYPE = %s%s" % (rtype, "  [TEST MODE - market is actually closed]" if closed else ""))
+    w("POSTED TODAY: brief=%s wrap=%s retro=%s" % (brief_done, wrap_done, retro_done))
+    w("TODAYS ENTRY TITLES: %s" % titles_today)
+
+    if entries:
+        last_at = entries[0].get("at") or ""
+        try:
+            dt = datetime.datetime.fromisoformat(last_at.replace("Z", "+00:00"))
+            age = (datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds() / 60.0
+            w("DEDUPE: last entry %.0f min ago (guard window %d min)%s"
+              % (age, a.dedupe_min, "  <-- INSIDE GUARD, check for overlap before acting" if age < a.dedupe_min else ""))
+        except Exception:
+            pass
+
+    # ---- portfolio ---------------------------------------------------------
+    p = get("/api/portfolios/" + urllib.parse.quote(portfolio))
+    tv, cash = p["total_value"], p["cash"]
+    pos = sorted(p.get("positions") or [], key=lambda x: -x["market_value"])
+    day_pl = sum((x["price"] - (x.get("previous_close") or x["price"])) * x["quantity"] for x in pos)
+    prev_tv = tv - day_pl
+    w("")
+    w("FUND %s: total %s | cash %s (%.1f%%) | total P/L %s (%.2f%%) | day P/L %s (%.2f%%)"
+      % (portfolio, money(tv), money(cash), 100.0 * cash / tv if tv else 0,
+         money(p["total_pl"]), p["total_pl_pct"], money(day_pl),
+         100.0 * day_pl / prev_tv if prev_tv else 0))
+    try:
+        spy = get("/api/quote/SPY")
+        pc = spy.get("previous_close") or 0
+        if pc:
+            w("SPY today: %.2f%%" % (100.0 * (spy["price"] - pc) / pc))
+    except Exception:
+        w("SPY today: unavailable")
+
+    w("POSITIONS (ticker qty avg->px  P/L%  %fund  today%):")
+    flags = []
+    for x in pos:
+        pct_fund = 100.0 * x["market_value"] / tv if tv else 0
+        pc = x.get("previous_close") or x["price"]
+        today_pct = 100.0 * (x["price"] - pc) / pc if pc else 0
+        w("  %-6s %8.2f  %9.2f -> %9.2f  %+7.2f%%  %5.1f%%  %+6.2f%%"
+          % (x["ticker"], x["quantity"], x["avg_cost"], x["price"],
+             x["unrealized_pl_pct"], pct_fund, today_pct))
+        if pct_fund >= a.conc:
+            flags.append("%s is %.1f%% of fund (>= CONCENTRATION_FLAG_PCT %.0f) - written justification required"
+                         % (x["ticker"], pct_fund, a.conc))
+        if x["unrealized_pl_pct"] <= -a.dd:
+            flags.append("%s is %.1f%% from cost (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
+                         % (x["ticker"], x["unrealized_pl_pct"], a.dd))
+    w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
+
+    # ---- journal digest ----------------------------------------------------
+    w("")
+    w("TODAYS BRIEF (governing game plan, full text):")
+    brief = next((e for e in todays if "pre-market brief" in (e.get("title") or "").lower()), None)
+    w(("  " + (brief.get("body") or "").strip().replace("\n", "\n  ")) if brief else "  (no brief posted today)")
+
+    w("")
+    w("RECENT ENTRIES (%d shown, TL;DR footers only - request a full body only if you must):" % a.tldr)
+    shown = 0
+    for e in notes:
+        if brief is not None and e is brief:
+            continue
+        t = tldr_of(e.get("body"))
+        w("  [%s] %s" % ((e.get("at") or "")[:16], (e.get("title") or "")[:80]))
+        if t:
+            w("    " + t.replace("\n", "\n    "))
+        shown += 1
+        if shown >= a.tldr:
+            break
+    trades_today = [e for e in todays if (e.get("kind") or "") == "trade"]
+    w("TRADE TICKETS TODAY: " + ("; ".join((e.get("title") or "") for e in trades_today) if trades_today else "none"))
+
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("ROUND CONTEXT FAILED: %s: %s" % (type(exc).__name__, exc))
+        print("Fall back to individual curl calls for this round, and note the failure in STEP 5.")
+        sys.exit(1)
