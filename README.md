@@ -34,6 +34,10 @@ dashboard lives at http://localhost:8642/dashboard — live price charts (intrad
 tooltip), one-click paper trading, live position P/L, account switching, the AI
 trader panel, and the per-account journal. Light/dark follows your system.
 
+There is also a native iOS client in [`ios/`](ios/README.md): a SwiftUI app that
+talks to the same server (portfolios, live positions, performance chart, journals;
+read-only for now).
+
 ### One-call context for external assistants
 
 ```bash

@@ -26,3 +26,10 @@ data/*.db
 .DS_Store
 .idea/
 .vscode/
+
+# Xcode / SwiftPM
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+DerivedData/
