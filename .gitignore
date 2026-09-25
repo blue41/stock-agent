@@ -42,3 +42,7 @@ data/*.db
 xcuserdata/
 *.xcuserstate
 DerivedData/
+
+# Generated eval packs, ground truth and model answers (eval_pack/eval_grade
+# working data; contains recipient addresses).
+ops/evals/
