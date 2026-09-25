@@ -11,6 +11,13 @@ venv/
 # Environment / secrets
 .env
 
+# Local ops state — notify_config.json holds the LINE bot's API key, the
+# recipients and the current tunnel URL; it stays on this Mac.
+ops/notify_config.json
+ops/.notify_alert_state.json
+ops/*.tmp
+ops/*.log
+
 # Local data
 *.db
 *.sqlite
