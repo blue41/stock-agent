@@ -19,6 +19,7 @@ ops/fund_tokens.json
 ops/.notify_alert_state.json
 ops/*.tmp
 ops/*.log
+ops/.dashboard_snapshot.json
 
 # Local data
 *.db
