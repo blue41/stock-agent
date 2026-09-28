@@ -62,7 +62,7 @@ def main():
                             continue
                         block = txt[i:i + 1500]
                         for ch in ("email-en", "email-ja", "webhook-zh"):
-                            m = re.search(ch + r":\s*([^\n]{0,110})", block)
+                            m = re.search(re.escape(ch) + r"(?: \([^)]*\))?:\s*([^\n]{0,110})", block)
                             if m:
                                 rows.append((st, t, ch, m.group(1).strip()))
     rows.sort()
@@ -71,7 +71,8 @@ def main():
         day = time.strftime("%Y-%m-%d", time.localtime(st))
         low = msg.lower()
         state = ("sent" if low.startswith("sent") else
-                 "drafted" if low.startswith("draft") else "FAILED")
+                 "drafted" if low.startswith("draft") else
+                 "dry" if low.startswith("dry") else "FAILED")
         agg[(day, ch)][state] += 1
         if a.rows:
             print("%s %-18s %-10s %s" % (time.strftime("%m-%d %H:%M", time.localtime(st)), t, ch, msg[:90]))
