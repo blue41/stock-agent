@@ -17,7 +17,10 @@ What it does, in order (each step reports OK / FIXED / FAIL):
   4. notify.py --selftest - exercises the outbound Chinese channel without
      delivering anything; it also re-syncs notify_config.json to the new
      tunnel as a side effect.
-  5. Claude desktop app - the Cowork fund rounds only fire while it runs.
+  5. Dashboard snapshot - loads the launchd agent
+     (com.ianlee.stockagent-snapshot, every 15 min) if it isn't loaded, then
+     runs ops/dashboard_snapshot.py once and checks every portfolio landed.
+  6. Claude desktop app - the Cowork fund rounds only fire while it runs.
 
 Never touches stock_agent.db and never sends a LINE message to anyone. The
 channel access token is read from ~/dev/line-bot/.env and never printed.
@@ -193,7 +196,49 @@ def notify_selftest(fix):
         print(("\n" + p.stdout + p.stderr).replace("\n", "\n      ")[:2000])
 
 
-# --- 5. Claude app ---------------------------------------------------------
+# --- 5. dashboard snapshot -------------------------------------------------
+
+SNAPSHOT_LABEL = "com.ianlee.stockagent-snapshot"
+SNAPSHOT_PLIST = os.path.join(HOME, "Library", "LaunchAgents", SNAPSHOT_LABEL + ".plist")
+SNAPSHOT_SCRIPT = os.path.join(OPS, "dashboard_snapshot.py")
+SNAPSHOT_OUT = os.path.join(OPS, ".dashboard_snapshot.json")
+
+
+def snapshot_loaded():
+    return subprocess.run(["launchctl", "print", "gui/%d/%s" % (UID, SNAPSHOT_LABEL)],
+                          capture_output=True).returncode == 0
+
+
+def ensure_snapshot_agent(fix):
+    if snapshot_loaded():
+        return report("OK", "snapshot agent", "loaded (every 15 min)")
+    if not fix:
+        return report("FAIL", "snapshot agent", "not loaded (run without --check to load it)")
+    p = subprocess.run(["launchctl", "load", "-w", SNAPSHOT_PLIST], capture_output=True, text=True)
+    if snapshot_loaded():
+        report("FIXED", "snapshot agent", "loaded %s" % SNAPSHOT_LABEL)
+    else:
+        report("FAIL", "snapshot agent", "load failed: %s" % (p.stderr.strip() or p.stdout.strip())[:120])
+
+
+def snapshot_now(fix):
+    if not fix:
+        return report("SKIP", "dashboard snapshot", "skipped in --check (it rewrites %s)"
+                      % os.path.basename(SNAPSHOT_OUT))
+    p = subprocess.run([sys.executable, SNAPSHOT_SCRIPT], capture_output=True, text=True, timeout=180)
+    try:
+        snap = json.load(open(SNAPSHOT_OUT))
+    except (OSError, ValueError) as e:
+        return report("FAIL", "dashboard snapshot", "no readable output (%s) %s" % (e, p.stderr.strip()[-120:]))
+    ports = snap.get("portfolios") or {}
+    missing = [n for n, v in ports.items() if v is None]
+    if p.returncode != 0 or snap.get("error") or missing:
+        report("FAIL", "dashboard snapshot", "missing %s - %s" % (missing, snap.get("error")))
+    else:
+        report("OK", "dashboard snapshot", "%d portfolios written at %s" % (len(ports), snap.get("taken_at")))
+
+
+# --- 6. Claude app ---------------------------------------------------------
 
 def claude_app():
     # `is running` asks without launching the app (pgrep can miss it from sandboxed shells).
@@ -216,6 +261,8 @@ def main():
     ensure_server(fix)
     ensure_webhook(fix)
     notify_selftest(fix)
+    ensure_snapshot_agent(fix)
+    snapshot_now(fix)
     claude_app()
 
     bad = [r for r in results if r[0] == "FAIL"]
