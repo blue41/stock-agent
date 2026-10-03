@@ -260,6 +260,12 @@ def dashboard_page() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/positions")
+def positions_page() -> FileResponse:
+    """Every agent's open positions in one sortable table, with per-agent summaries."""
+    return FileResponse(STATIC_DIR / "positions.html", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/journals")
 def journals_page() -> FileResponse:
     """Every AI agent's journal, side by side or as one merged stream."""

@@ -122,9 +122,10 @@ entirely (trusted local DB access).
 
 ### Frontend
 
-Three pages under `web/static/`: `stats.html` (homepage, `/`), `index.html`
-(the per-account dashboard, `/dashboard`; `/stats` 308-redirects to `/`), and
-`journals.html` (`/journals`). Each header's `stock-agent` brand links back to
+Four pages under `web/static/`: `stats.html` (homepage, `/`), `index.html`
+(the per-account dashboard, `/dashboard`; `/stats` 308-redirects to `/`),
+`positions.html` (`/positions`: every agent's positions in one sortable table,
+built from a single `/api/context` poll), and `journals.html` (`/journals`). Each header's `stock-agent` brand links back to
 `/`. Vanilla JS + hand-drawn SVG charts, no build step, served with
 `Cache-Control: no-cache`. Conventions: all dynamic
 strings (account names, model output) go through `textContent`, never
