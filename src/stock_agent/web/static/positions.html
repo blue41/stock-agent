@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stock-agent — positions</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- media=print + onload swap: the font CSS must never block first paint -->
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<style>
+  :root {
+    --bg: #0a0c0f; --panel: #0e1115; --panel-2: #0c0f12;
+    --line: #1a1f25; --line-2: #14181d; --line-3: #232a31; --grid: #171c22;
+    --ink: #e8eaed; --ink-hi: #f3f5f7; --ink-2: #8a929b; --ink-3: #6c757e;
+    --ink-4: #545c65; --ink-5: #454d56; --ink-6: #3d454e;
+    --up: #5fd39a; --up-dim: #3f8c68; --down: #e8705f; --down-dim: #8c4a3f;
+    --gold: #c9a86a; --gold-hi: #e2c894; --blue: #7fa8d6;
+    --sans: 'IBM Plex Sans', system-ui, sans-serif;
+    --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { background: var(--bg); }
+  body { font: 14px/1.5 var(--sans); color: var(--ink); padding-bottom: 96px; }
+  a { color: var(--gold); text-decoration: none; }
+  a:hover { color: var(--gold-hi); }
+  ::selection { background: var(--gold); color: var(--bg); }
+  button, input { font-family: var(--sans); }
+
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: 1ms !important; animation-delay: 0ms !important; } }
+  body.settled * { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+
+  header.top {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; gap: 24px;
+    padding: 0 40px; height: 60px;
+    background: rgba(10,12,15,0.86); backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; color: inherit; }
+  .brand:hover .name { color: var(--gold); }
+  .brand .name { font-family: var(--mono); font-size: 14px; font-weight: 500; }
+  .brand .sub { font-size: 11px; color: var(--ink-4); }
+  header.top nav { display: flex; gap: 22px; font-size: 12.5px; }
+  header.top nav a { color: var(--ink-2); }
+  header.top nav a:hover { color: var(--ink); }
+  header.top nav a.here { color: var(--ink); border-bottom: 1px solid var(--gold); padding-bottom: 3px; }
+  .spacer { flex: 1; }
+  #asOf { font-size: 11.5px; color: var(--ink-4); font-family: var(--mono); white-space: nowrap; }
+  .chip { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+  .chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-5); }
+  .chip .val { color: var(--ink); font-family: var(--mono); }
+
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 0 40px; }
+  .rule { border-top: 1px solid #161a1f; }
+  .eyebrow { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ink-4); }
+  h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+  h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .h2sub { font-size: 11.5px; color: var(--ink-4); }
+  .sechead { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  .sechead .l { display: flex; align-items: baseline; gap: 14px; }
+
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; margin-top: 20px; background: var(--line); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .kpi { background: var(--panel); padding: 22px 22px 20px; animation: fadeUp 560ms both; }
+  .kpi .v { font-family: var(--mono); font-weight: 300; font-size: 34px; line-height: 1; letter-spacing: -0.03em; margin-top: 14px; }
+  .kpi .s { font-size: 11.5px; color: var(--ink-4); margin-top: 9px; line-height: 1.5; }
+
+  .up { color: var(--up); } .down { color: var(--down); } .flat { color: var(--ink-2); }
+
+  table.grid { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.grid th {
+    padding: 0 10px 10px; border-bottom: 1px solid #1e242a; text-align: right; white-space: nowrap;
+    font-size: 10px; font-weight: 500; letter-spacing: 0.13em; text-transform: uppercase; color: #4f575f;
+  }
+  table.grid th.l, table.grid td.l { text-align: left; }
+  table.grid th button {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit;
+  }
+  table.grid th button:hover { color: var(--ink-2); }
+  table.grid th button:focus-visible { outline: 1px solid var(--gold); outline-offset: 3px; }
+  table.grid th[aria-sort="ascending"] button, table.grid th[aria-sort="descending"] button { color: var(--gold); }
+  table.grid th .arr { font-size: 9px; width: 8px; display: inline-block; }
+  table.grid td { padding: 11px 10px; border-bottom: 1px solid var(--line-2); text-align: right; font-family: var(--mono); color: var(--ink-2); white-space: nowrap; }
+  table.grid td.txt { font-family: var(--sans); color: var(--ink); }
+  table.grid tbody tr:hover { background: #12161a; }
+  table.grid tbody tr.sel { background: #14120e; }
+  table.grid tfoot td { border-bottom: 0; border-top: 1px solid #1e242a; color: var(--ink); padding-top: 12px; }
+  td .tk { font-family: var(--mono); font-weight: 500; color: var(--ink-hi); }
+  td .sub { font-size: 10.5px; color: var(--ink-4); font-family: var(--sans); }
+  td.rank { color: var(--ink-5); width: 36px; }
+  tr.clickable { cursor: pointer; }
+  .kind { display: inline-block; font-size: 9.5px; letter-spacing: 0.1em; padding: 1px 5px; border: 1px solid var(--line-3); border-radius: 2px; color: var(--ink-3); margin-left: 8px; vertical-align: 1px; }
+  .gainbar { display: inline-block; height: 6px; border-radius: 1px; vertical-align: middle; margin-right: 8px; }
+  .tablescroll { overflow-x: auto; }
+
+  .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill { border: 1px solid #1e242a; background: var(--panel-2); color: var(--ink-3); font-size: 11.5px; padding: 5px 11px; border-radius: 2px; cursor: pointer; }
+  .pill:hover { color: var(--ink); }
+  .pill.on { background: #1e242a; color: var(--ink); border-color: #2c343c; }
+  .pill.agent:not(.on) { color: var(--ink-5); text-decoration: line-through; text-decoration-color: var(--ink-6); }
+  .pillsep { width: 1px; align-self: stretch; background: var(--line-3); margin: 2px 4px; }
+  input.search { background: var(--panel-2); border: 1px solid #1e242a; color: var(--ink); font-size: 12px; padding: 6px 10px; border-radius: 2px; width: 150px; font-family: var(--mono); }
+  input.search:focus { outline: none; border-color: var(--gold); }
+  .empty { color: var(--ink-4); font-size: 12.5px; padding: 16px 10px; }
+  .note { font-size: 11px; color: var(--ink-5); margin-top: 14px; }
+
+  @media (max-width: 1180px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    header.top { padding: 0 20px; }
+    .wrap { padding-left: 16px; padding-right: 16px; }
+  }
+  @media (max-width: 900px) {
+    header.top nav { display: none; }
+    .tablescroll table.grid { min-width: 900px; }
+  }
+</style>
+</head>
+<body>
+
+  <header class="top">
+    <a class="brand" href="/" title="Back to stats">
+      <span class="name">stock-agent</span>
+      <span class="sub">positions</span>
+    </a>
+    <nav>
+      <a href="/positions" class="here">Positions</a>
+      <a href="/dashboard#positions">Holdings</a>
+      <a href="/dashboard#activity">Agent</a>
+      <a href="/dashboard#journal">Journal</a>
+      <a href="/journals">Agent journals</a>
+      <a href="/">Stats</a>
+    </nav>
+    <div class="spacer"></div>
+    <div class="chip"><span class="dot" id="mktDot"></span><span>Market</span><span class="val" id="mktState">—</span></div>
+    <div id="asOf"></div>
+  </header>
+
+  <main class="wrap">
+    <section style="padding-top:40px">
+      <div class="eyebrow">All agents</div>
+      <h1 style="margin-top:8px">Positions</h1>
+      <div class="kpis" id="kpis"></div>
+    </section>
+
+    <section class="rule" style="padding-top:36px;margin-top:40px">
+      <div class="sechead">
+        <div class="l"><h2>Agents</h2><span class="h2sub">click a row to show only that agent; click again for all</span></div>
+      </div>
+      <div class="tablescroll">
+        <table class="grid" id="agentTable">
+          <thead><tr></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="rule" style="padding-top:36px;margin-top:40px">
+      <div class="sechead">
+        <div class="l"><h2>All positions</h2><span class="h2sub" id="posCount"></span></div>
+        <div class="filters">
+          <div class="pills" id="acctPills" role="group" aria-label="Filter by agent"></div>
+          <input class="search" id="tickerSearch" type="search" placeholder="Ticker…" aria-label="Filter by ticker" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="tablescroll">
+        <table class="grid" id="posTable">
+          <thead><tr></tr></thead>
+          <tbody></tbody>
+          <tfoot></tfoot>
+        </table>
+      </div>
+      <div class="empty" id="posEmpty" hidden>No open positions match.</div>
+      <p class="note">Gain is unrealized: live price against average cost. Paper trading on real market data — virtual money only, not investment advice.</p>
+    </section>
+  </main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmtMoney = (x, dp) => x == null ? "—"
+  : "$" + x.toLocaleString("en-US", { minimumFractionDigits: dp ?? 2, maximumFractionDigits: dp ?? 2 });
+const fmtSignedMoney = (x, dp) => x == null ? "—" : (x >= 0 ? "+" : "−") + fmtMoney(Math.abs(x), dp);
+const fmtPct = (x, dp) => x == null ? "—" : (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(dp ?? 2) + "%";
+const fmtQty = x => x == null ? "—" : x.toLocaleString("en-US", { maximumFractionDigits: 4 });
+const tone = x => x == null || x === 0 ? "flat" : x > 0 ? "up" : "down";
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ } },
+};
+
+const state = {
+  data: null,
+  agents: [],     // one row per portfolio
+  positions: [],  // flattened across every portfolio
+  hidden: new Set(store.get("positions.hidden", [])),  // deselected portfolio keys
+  query: "",
+  agentSort: store.get("positions.agentSort", { key: "total_pl_pct", dir: -1 }),
+  posSort: store.get("positions.posSort", { key: "pl_pct", dir: -1 }),
+};
+
+// Column specs: key → sortable value; render → cell contents.
+const AGENT_COLS = [
+  { key: "account", label: "Agent", l: true, val: r => r.account.toLowerCase(),
+    render: (td, r) => {
+      const nm = document.createElement("span"); nm.textContent = r.account;
+      const k = document.createElement("span"); k.className = "kind"; k.textContent = r.kind;
+      const sub = document.createElement("div"); sub.className = "sub"; sub.textContent = r.portfolio;
+      td.className = "txt l"; td.append(nm, k, sub);
+    } },
+  { key: "total_value", label: "Value", val: r => r.total_value, render: (td, r) => { td.textContent = fmtMoney(r.total_value); } },
+  { key: "total_pl", label: "Total P/L", val: r => r.total_pl, render: (td, r) => money(td, r.total_pl) },
+  { key: "total_pl_pct", label: "Total %", val: r => r.total_pl_pct, render: (td, r) => pct(td, r.total_pl_pct) },
+  { key: "unreal", label: "Unrealized", val: r => r.unreal, render: (td, r) => money(td, r.unreal) },
+  { key: "cash", label: "Cash", val: r => r.cash, render: (td, r) => { td.textContent = fmtMoney(r.cash, 0); } },
+  { key: "invested_pct", label: "Invested", val: r => r.invested_pct, render: (td, r) => { td.textContent = r.invested_pct.toFixed(1) + "%"; } },
+  { key: "count", label: "Positions", val: r => r.count, render: (td, r) => { td.textContent = r.count + (r.count ? ` · ${r.winners}↑ ${r.count - r.winners}↓` : ""); } },
+  { key: "best", label: "Best", val: r => r.best ? r.best.pl_pct : -Infinity, render: (td, r) => extreme(td, r.best) },
+  { key: "worst", label: "Worst", val: r => r.worst ? r.worst.pl_pct : Infinity, render: (td, r) => extreme(td, r.worst) },
+];
+
+const POS_COLS = [
+  { key: "rank", label: "#", sortable: false, render: (td, r, i) => { td.className = "rank"; td.textContent = i + 1; } },
+  { key: "ticker", label: "Ticker", l: true, val: r => r.ticker,
+    render: (td, r) => { td.className = "l"; const s = document.createElement("span"); s.className = "tk"; s.textContent = r.ticker; td.append(s); } },
+  { key: "account", label: "Agent", l: true, val: r => r.account.toLowerCase(),
+    render: (td, r) => {
+      td.className = "txt l"; td.textContent = r.account;
+      if (r.portfolioCount > 1) { const sub = document.createElement("div"); sub.className = "sub"; sub.textContent = r.portfolio; td.append(sub); }
+    } },
+  { key: "quantity", label: "Qty", val: r => r.quantity, render: (td, r) => { td.textContent = fmtQty(r.quantity); } },
+  { key: "avg_cost", label: "Avg cost", val: r => r.avg_cost, render: (td, r) => { td.textContent = fmtMoney(r.avg_cost); } },
+  { key: "price", label: "Price", val: r => r.price, render: (td, r) => { td.textContent = fmtMoney(r.price); } },
+  { key: "day_pct", label: "Day", val: r => r.day_pct, render: (td, r) => pct(td, r.day_pct) },
+  { key: "market_value", label: "Mkt value", val: r => r.market_value, render: (td, r) => { td.textContent = fmtMoney(r.market_value, 0); } },
+  { key: "weight", label: "Weight", val: r => r.weight, render: (td, r) => { td.textContent = r.weight == null ? "—" : r.weight.toFixed(1) + "%"; } },
+  { key: "pl", label: "Gain $", val: r => r.pl, render: (td, r) => money(td, r.pl) },
+  { key: "pl_pct", label: "Gain %", val: r => r.pl_pct,
+    render: (td, r) => {
+      const bar = document.createElement("span"); bar.className = "gainbar";
+      const w = r.pl_pct == null ? 0 : Math.min(48, Math.abs(r.pl_pct) / state.maxAbsPct * 48);
+      bar.style.width = w + "px";
+      bar.style.background = r.pl_pct >= 0 ? "var(--up-dim)" : "var(--down-dim)";
+      const v = document.createElement("span"); v.className = tone(r.pl_pct); v.textContent = fmtPct(r.pl_pct);
+      td.append(bar, v);
+    } },
+];
+
+function money(td, x) { td.className = tone(x); td.textContent = fmtSignedMoney(x); }
+function pct(td, x) { td.className = tone(x); td.textContent = fmtPct(x); }
+function extreme(td, p) {
+  if (!p) { td.textContent = "—"; return; }
+  const t = document.createElement("span"); t.className = "tk"; t.textContent = p.ticker + " ";
+  const v = document.createElement("span"); v.className = tone(p.pl_pct); v.textContent = fmtPct(p.pl_pct, 1);
+  td.append(t, v);
+}
+
+function sortRows(rows, cols, sort) {
+  const col = cols.find(c => c.key === sort.key) || cols.find(c => c.val);
+  return rows.slice().sort((a, b) => {
+    const x = col.val(a), y = col.val(b);
+    // Missing values always sink, whichever direction.
+    if (x == null && y == null) return 0;
+    if (x == null) return 1;
+    if (y == null) return -1;
+    if (typeof x === "string") return x.localeCompare(y) * sort.dir;
+    return (x - y) * sort.dir;
+  });
+}
+
+function renderHead(table, cols, sort, onSort) {
+  const tr = table.tHead.rows[0];
+  tr.replaceChildren();
+  for (const c of cols) {
+    const th = document.createElement("th");
+    if (c.l) th.className = "l";
+    if (c.sortable === false) { th.textContent = c.label; tr.append(th); continue; }
+    const active = sort.key === c.key;
+    th.setAttribute("aria-sort", active ? (sort.dir > 0 ? "ascending" : "descending") : "none");
+    const b = document.createElement("button");
+    b.type = "button";
+    const lab = document.createElement("span"); lab.textContent = c.label;
+    const arr = document.createElement("span"); arr.className = "arr"; arr.textContent = active ? (sort.dir > 0 ? "▲" : "▼") : "";
+    if (c.l) b.append(lab, arr); else b.append(arr, lab);
+    b.addEventListener("click", () => {
+      // First click on a column: text ascending, numbers descending (biggest first).
+      if (active) sort.dir = -sort.dir;
+      else { sort.key = c.key; sort.dir = c.l ? 1 : -1; }
+      onSort();
+    });
+    th.append(b);
+    tr.append(th);
+  }
+}
+
+function build(d) {
+  const agents = [], positions = [];
+  for (const a of d.accounts) {
+    for (const p of a.portfolios) {
+      const key = a.name + "\u0000" + p.name;
+      const ps = p.positions.map(x => ({
+        key, account: a.name, kind: a.kind, portfolio: p.name, portfolioCount: a.portfolios.length,
+        ticker: x.ticker, quantity: x.quantity, avg_cost: x.avg_cost, price: x.price,
+        market_value: x.market_value, pl: x.unrealized_pl, pl_pct: x.unrealized_pl_pct,
+        day_pct: x.price != null && x.previous_close ? (x.price / x.previous_close - 1) * 100 : null,
+        weight: x.market_value != null && p.total_value ? x.market_value / p.total_value * 100 : null,
+      }));
+      positions.push(...ps);
+      const ranked = ps.filter(x => x.pl_pct != null).sort((x, y) => y.pl_pct - x.pl_pct);
+      agents.push({
+        key, account: a.name, kind: a.kind, portfolio: p.name,
+        total_value: p.total_value, total_pl: p.total_pl, total_pl_pct: p.total_pl_pct, cash: p.cash,
+        invested_pct: p.total_value ? p.holdings_value / p.total_value * 100 : 0,
+        unreal: ps.reduce((s, x) => s + (x.pl || 0), 0),
+        count: ps.length, winners: ps.filter(x => (x.pl || 0) > 0).length,
+        best: ranked[0] || null, worst: ranked.length > 1 ? ranked[ranked.length - 1] : null,
+      });
+    }
+  }
+  state.agents = agents;
+  state.positions = positions;
+  state.maxAbsPct = Math.max(1, ...positions.map(x => Math.abs(x.pl_pct || 0)));
+  for (const k of [...state.hidden]) if (!agents.some(a => a.key === k)) state.hidden.delete(k);
+}
+
+function renderKpis() {
+  const f = state.data.fleet, ps = state.positions;
+  const unreal = ps.reduce((s, x) => s + (x.pl || 0), 0);
+  const cost = ps.reduce((s, x) => s + (x.avg_cost || 0) * (x.quantity || 0), 0);
+  const winners = ps.filter(x => (x.pl || 0) > 0).length;
+  const best = ps.filter(x => x.pl_pct != null).sort((a, b) => b.pl_pct - a.pl_pct)[0];
+  const tiles = [
+    ["Fleet value", fmtMoney(f.total_value, 0), `${state.agents.length} portfolios · ${fmtMoney(f.initial_cash, 0)} seeded`, null],
+    ["Fleet P/L", fmtSignedMoney(f.total_pl, 0), fmtPct(f.total_pl_pct) + " since inception", f.total_pl],
+    ["Unrealized gain", fmtSignedMoney(unreal, 0), (cost ? fmtPct(unreal / cost * 100) : "—") + " on open cost basis", unreal],
+    ["Open positions", String(ps.length), `${winners} up · ${ps.length - winners} down or flat`, null],
+    ["Top gainer", best ? best.ticker : "—", best ? `${fmtPct(best.pl_pct)} · ${best.account}` : "no positions", best ? best.pl_pct : null],
+  ];
+  const box = $("kpis");
+  box.replaceChildren();
+  tiles.forEach(([k, v, s, t], i) => {
+    const el = document.createElement("div"); el.className = "kpi"; el.style.animationDelay = i * 50 + "ms";
+    const e = document.createElement("div"); e.className = "eyebrow"; e.textContent = k;
+    const vv = document.createElement("div"); vv.className = "v " + (t == null ? "" : tone(t)); vv.textContent = v;
+    const ss = document.createElement("div"); ss.className = "s"; ss.textContent = s;
+    el.append(e, vv, ss); box.append(el);
+  });
+}
+
+function renderAgents() {
+  const table = $("agentTable");
+  renderHead(table, AGENT_COLS, state.agentSort, () => { store.set("positions.agentSort", state.agentSort); renderAgents(); });
+  const body = table.tBodies[0];
+  body.replaceChildren();
+  for (const r of sortRows(state.agents, AGENT_COLS, state.agentSort)) {
+    const tr = document.createElement("tr");
+    const solo = isSolo(r.key);
+    tr.className = "clickable" + (solo ? " sel" : "");
+    tr.tabIndex = 0;
+    tr.title = solo ? "Show every agent again" : "Show only this agent's positions";
+    for (const c of AGENT_COLS) { const td = document.createElement("td"); c.render(td, r); tr.append(td); }
+    const pick = () => setHidden(solo ? [] : state.agents.filter(a => a.key !== r.key).map(a => a.key));
+    tr.addEventListener("click", pick);
+    tr.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+    body.append(tr);
+  }
+}
+
+function renderPills() {
+  const box = $("acctPills");
+  box.replaceChildren();
+  const mk = (label, on, onClick, cls) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "pill" + (cls ? " " + cls : "") + (on ? " on" : "");
+    b.textContent = label;
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    b.addEventListener("click", onClick);
+    box.append(b);
+  };
+  const all = state.agents.map(a => a.key);
+  mk("All", state.hidden.size === 0, () => setHidden([]), "bulk");
+  mk("None", all.length > 0 && all.every(k => state.hidden.has(k)), () => setHidden(all), "bulk");
+  const sep = document.createElement("span"); sep.className = "pillsep"; box.append(sep);
+  const multi = new Set(state.agents.map(a => a.account)).size !== state.agents.length;
+  for (const a of state.agents) {
+    const on = !state.hidden.has(a.key);
+    mk(multi ? `${a.account} · ${a.portfolio}` : a.account, on, () => {
+      const next = new Set(state.hidden);
+      if (on) next.add(a.key); else next.delete(a.key);
+      setHidden([...next]);
+    }, "agent");
+  }
+}
+
+function renderPositions() {
+  const table = $("posTable");
+  renderHead(table, POS_COLS, state.posSort, () => { store.set("positions.posSort", state.posSort); renderPositions(); });
+  const q = state.query.trim().toUpperCase();
+  const rows = sortRows(state.positions.filter(r =>
+    !state.hidden.has(r.key) && (!q || r.ticker.includes(q))), POS_COLS, state.posSort);
+  const body = table.tBodies[0];
+  body.replaceChildren();
+  rows.forEach((r, i) => {
+    const tr = document.createElement("tr");
+    for (const c of POS_COLS) { const td = document.createElement("td"); c.render(td, r, i); tr.append(td); }
+    body.append(tr);
+  });
+  $("posEmpty").hidden = rows.length > 0;
+  $("posEmpty").textContent = state.agents.length && state.agents.every(a => state.hidden.has(a.key))
+    ? "No agents selected — pick one above, or All." : "No open positions match.";
+  $("posCount").textContent = `${rows.length} of ${state.positions.length}`;
+
+  // Totals for whatever is currently shown.
+  const foot = table.tFoot;
+  foot.replaceChildren();
+  if (rows.length) {
+    const mv = rows.reduce((s, r) => s + (r.market_value || 0), 0);
+    const pl = rows.reduce((s, r) => s + (r.pl || 0), 0);
+    const cost = rows.reduce((s, r) => s + (r.avg_cost || 0) * (r.quantity || 0), 0);
+    const tr = document.createElement("tr");
+    const cells = POS_COLS.map(() => document.createElement("td"));
+    cells[1].className = "txt l"; cells[1].textContent = "Total";
+    cells[POS_COLS.findIndex(c => c.key === "market_value")].textContent = fmtMoney(mv, 0);
+    money(cells[POS_COLS.findIndex(c => c.key === "pl")], pl);
+    pct(cells[POS_COLS.findIndex(c => c.key === "pl_pct")], cost ? pl / cost * 100 : null);
+    tr.append(...cells);
+    foot.append(tr);
+  }
+}
+
+function isSolo(key) {
+  return state.agents.length > 1 && !state.hidden.has(key)
+    && state.agents.every(a => a.key === key || state.hidden.has(a.key));
+}
+
+function setHidden(keys) {
+  state.hidden = new Set(keys);
+  store.set("positions.hidden", keys);
+  renderAgents(); renderPills(); renderPositions();
+}
+
+function renderAll() {
+  renderKpis(); renderAgents(); renderPills(); renderPositions();
+  const open = state.data.market && state.data.market.open;
+  $("mktState").textContent = open ? "open" : "closed";
+  $("mktDot").style.background = open ? "var(--up)" : "var(--ink-5)";
+  $("asOf").textContent = "As of " + new Date(state.data.generated_at).toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+  }).replace(",", " ·");
+  requestAnimationFrame(() => setTimeout(() => document.body.classList.add("settled"), 700));
+}
+
+async function load() {
+  try {
+    const r = await fetch("/api/context?trades=0", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    state.data = await r.json();
+    build(state.data);
+    renderAll();
+  } catch (e) {
+    // Keep showing the last good snapshot; only an empty page says why.
+    if (!state.data) { $("posEmpty").hidden = false; $("posEmpty").textContent = "Couldn't load positions: " + e.message; }
+  }
+}
+
+$("tickerSearch").addEventListener("input", e => { state.query = e.target.value; renderPositions(); });
+
+(async function init() {
+  // The first /api/context call quotes every holding and can take a few seconds.
+  $("posCount").textContent = "Loading live prices…";
+  await load();
+  setInterval(() => { if (!document.hidden) load(); }, 15_000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+})();
+</script>
+</body>
+</html>
