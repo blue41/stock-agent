@@ -24,7 +24,10 @@ CHECKS = [
     ("history.py escape hatch",      lambda t, k: ("history.py %s " % k) in t, None),
     ("never-skip-a-check rule",      lambda t, k: "NEVER let a thin digest" in t, None),
     ("connector output discipline",  lambda t, k: "CONNECTOR OUTPUT DISCIPLINE" in t, None),
-    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t, None),
+    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t,
+                                     ["steady", "cruise", "bold", "rocket"]),
+    # 2026-10-11: Ian raised the AI Fund cap to 150000 (its file is exempt from condense).
+    ("ai: MEMORY_FILE_MAX_BYTES 150000", lambda t, k: "MEMORY_FILE_MAX_BYTES: 150000" in t, ["ai"]),
     ("retro --tldr args",            lambda t, k: "--tldr 12" in t, None),
     # 2026-09-24: the email fallback SENDS via Gmail (drafts sat unsent Sep 22-23),
     # and only when notify.py confirms Mail did not deliver.
@@ -32,6 +35,9 @@ CHECKS = [
                                                   and "FALLBACK: Gmail connector create_draft" not in t, None),
     ("fallback keyed to notify.py line", lambda t, k: "EMAIL FALLBACK NEEDED" in t, None),
     ("no improvised probe emails",       lambda t, k: "never send test, probe or diagnostic emails" in t, None),
+    ("repeat-add pause rule (Oct 3)",  lambda t, k: "REPEAT-ADD PAUSE (standing instruction from Ian, Oct 3 2026" in t, None),
+    ("held rounds write nothing (Oct 3)", lambda t, k: "MEMORY_FILE ON HELD ROUNDS (standing instruction from Ian, Oct 3 2026)" in t, None),
+    ("  ...single Last-intraday line", lambda t, k: "Last intraday status:" in t, None),
     ("zh URL via notify_config",     lambda t, k: "notify_config.json" in t, None),
     ("no inline ngrok URL",          lambda t, k: "ngrok-free.app" not in t, None),
     ("404 = dead tunnel wording",    lambda t, k: "TUNNEL IS OFFLINE" in t, None),

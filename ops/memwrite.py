@@ -18,7 +18,15 @@ GUARANTEES
   * the LESSONS LEARNED block is always left as the last thing in the file
   * the size is reported against MEMORY_FILE_MAX_BYTES after every write
 
+RETENTION
+  Every write also prunes the per-write backups (*.append/.replace/.lessons.<ts>.bak)
+  older than RETAIN_DAYS from memory-archive. Only those files are ever removed: the
+  full-file condense archives (*-full-<date>.md, searched by history.py), the prompt
+  backups and the subfolders are never touched. `prune <fund>` runs it by hand;
+  add --dry-run to see what would go.
+
 COMMANDS
+  prune     <fund> [--dry-run]                     remove per-write backups > RETAIN_DAYS old
   read      <fund> [--section lessons|retros] [--tail N]
   replace   <fund> --old OLDFILE --new NEWFILE     one exact, unique replacement
   lessons   <fund> --from FILE                     replace the lessons block body
@@ -41,9 +49,18 @@ import memfile
 
 START = "<!-- LESSONS LEARNED START -->"
 END = "<!-- LESSONS LEARNED END -->"
-MAX_BYTES = 50000
+MAX_BYTES = 50000                     # default cap: steady / cruise / bold / rocket
+MAX_BYTES_BY_FUND = {"ai": 150000}  # 2026-10-11 Ian raised the AI Fund cap (file is exempt from condense)
+
+
+def cap_for(fund):
+    return MAX_BYTES_BY_FUND.get(fund, MAX_BYTES)
 ARCHIVE = os.path.expanduser(
     "~/Documents/Documents - Mac/Claude/Projects/Stock Finance/memory-archive")
+RETAIN_DAYS = 14
+# The ONLY files retention may remove: the per-write backups this script makes.
+import re as _re
+_PRUNABLE = _re.compile(r"^stock-agent-[a-z-]+\.(append|replace|lessons)\.\d{8}-\d{6}\.bak$")
 
 
 def resolve(fund):
@@ -66,11 +83,43 @@ def split_block(text):
     return ("\n".join(lines[:i]), "\n".join(lines[i + 1:j]), "\n".join(lines[j + 1:]))
 
 
+def prune(dry_run=False, days=RETAIN_DAYS):
+    """Remove per-write backups older than `days`. Returns (removed, kept, bytes).
+    Never recurses, never touches anything _PRUNABLE does not match."""
+    cutoff = datetime.datetime.now().timestamp() - days * 86400
+    removed, kept, freed = [], 0, 0
+    try:
+        names = os.listdir(ARCHIVE)
+    except FileNotFoundError:
+        return removed, kept, freed
+    for n in names:
+        if not _PRUNABLE.match(n):
+            continue
+        p = os.path.join(ARCHIVE, n)
+        if not os.path.isfile(p):
+            continue
+        if os.path.getmtime(p) < cutoff:
+            freed += os.path.getsize(p)
+            removed.append(n)
+            if not dry_run:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        else:
+            kept += 1
+    return removed, kept, freed
+
+
 def backup(path, tag):
     os.makedirs(ARCHIVE, exist_ok=True)
     dest = os.path.join(ARCHIVE, "%s.%s.%s.bak" % (
         os.path.basename(path)[:-3], tag, datetime.datetime.now().strftime("%Y%m%d-%H%M%S")))
     shutil.copy2(path, dest)
+    try:
+        prune()          # retention rides along with every write; never fatal
+    except Exception:
+        pass
     return dest
 
 
@@ -83,11 +132,24 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def report(path):
+def report(path, fund=None):
     n = os.path.getsize(path)
-    flag = "  OVER MEMORY_FILE_MAX_BYTES (%d) - condense on the next retro" % MAX_BYTES \
-        if n > MAX_BYTES else ""
+    cap = cap_for(fund)
+    flag = "  OVER MEMORY_FILE_MAX_BYTES (%d) - condense on the next retro" % cap \
+        if n > cap else ""
     print("   %s now %d bytes%s" % (os.path.basename(path), n, flag))
+
+
+def cmd_prune(a):
+    removed, kept, freed = prune(dry_run=a.dry_run)
+    verb = "would remove" if a.dry_run else "removed"
+    print("%s %d per-write backup(s) older than %d days (%.1f MB); %d kept"
+          % (verb, len(removed), RETAIN_DAYS, freed / 1e6, kept))
+    for n in sorted(removed)[:12]:
+        print("   " + n)
+    if len(removed) > 12:
+        print("   ... and %d more" % (len(removed) - 12))
+    return 0
 
 
 def cmd_check(a):
@@ -95,7 +157,7 @@ def cmd_check(a):
     t = open(p, encoding="utf-8").read()
     parts = split_block(t)
     print("path   : %s" % p)
-    print("size   : %d bytes (max %d)" % (len(t.encode()), MAX_BYTES))
+    print("size   : %d bytes (max %d)" % (len(t.encode()), cap_for(a.fund)))
     if parts is None:
         print("lessons: BLOCK MISSING OR MALFORMED - create it once at the end of the file")
         return 1
@@ -135,7 +197,7 @@ def cmd_replace(a):
     b = backup(p, "replace")
     write_atomic(p, t.replace(old, new))
     print("replaced 1 occurrence.  backup: %s" % b)
-    report(p)
+    report(p, a.fund)
     return 0
 
 
@@ -158,7 +220,7 @@ def cmd_lessons(a):
     write_atomic(p, out)
     bullets = len([l for l in body.split("\n") if l.strip().startswith(("- ", "* "))])
     print("lessons block replaced: %d bullets.  backup: %s" % (bullets, b))
-    report(p)
+    report(p, a.fund)
     return 0
 
 
@@ -179,16 +241,18 @@ def cmd_append(a):
     write_atomic(p, out)
     print("appended %d chars%s.  backup: %s"
           % (len(add), "" if parts is None else " (lessons block kept last)", b))
-    report(p)
+    report(p, a.fund)
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("check", "read", "replace", "lessons", "append"):
+    for name in ("check", "read", "replace", "lessons", "append", "prune"):
         s = sub.add_parser(name)
         s.add_argument("fund", choices=sorted(memfile.FILENAME))
+        if name == "prune":
+            s.add_argument("--dry-run", action="store_true")
         if name == "read":
             s.add_argument("--section", choices=["lessons", "retros"])
             s.add_argument("--tail", type=int)
@@ -199,7 +263,7 @@ def main():
             s.add_argument("--from", dest="getfrom", required=True)
     a = ap.parse_args()
     return {"check": cmd_check, "read": cmd_read, "replace": cmd_replace,
-            "lessons": cmd_lessons, "append": cmd_append}[a.cmd](a)
+            "lessons": cmd_lessons, "append": cmd_append, "prune": cmd_prune}[a.cmd](a)
 
 
 if __name__ == "__main__":
