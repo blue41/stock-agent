@@ -303,11 +303,15 @@ def _diagnose(raw, body, url, cfg_path):
     # The bot (index.js /send) reached LINE's Messaging API and LINE itself rejected the
     # push - not an ngrok fault at all. The bot forwards LINE's own status/message in the
     # response body precisely so this is distinguishable from every other failure mode.
-    m_status = re.search(r'"lineStatus"\s*:\s*(\d+)', body)
-    if m_status:
-        line_status = m_status.group(1)
-        m_msg = re.search(r'"lineMessage"\s*:\s*"([^"]*)"', body)
-        line_msg = m_msg.group(1) if m_msg else ""
+    line_status, line_msg = None, ""
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict) and parsed.get("lineStatus"):
+            line_status = str(parsed["lineStatus"])
+            line_msg = str(parsed.get("lineMessage") or "")
+    except Exception:
+        pass
+    if line_status:
         if line_status == "429" and "monthly limit" in line_msg.lower():
             return "line_quota", (
                 "NOT DELIVERED - LINE'S MONTHLY MESSAGE QUOTA IS EXHAUSTED (LINE API 429)\n"

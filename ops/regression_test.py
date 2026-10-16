@@ -21,7 +21,7 @@ REG = glob.glob(os.path.expanduser(
 FUNDS = {  # key: (task, portfolio, journal account, memory file, expected model)
     "ai":     ("ai-trading", "AI Fund", "AI Trader", "stock-agent-platform.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
     "steady": ("ai-trading-steady", "Steady AI Fund", "Steady AI Trader", "stock-agent-steady-fund.md", None),
-    "cruise": ("ai-trading-cruise", "Cruise AI Fund", "Cruise AI Trader", "stock-agent-cruise-fund.md", "claude-sonnet-5"),
+    "cruise": ("ai-trading-cruise", "Cruise AI Fund", "Cruise AI Trader", "stock-agent-cruise-fund.md", "claude-sonnet-5-5"),   # Ian switched it himself 2026-10-02
     "bold":   ("ai-trading-bold", "Bold AI Fund", "Bold AI Trader", "stock-agent-bold-fund.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
     "rocket": ("ai-trading-rocket", "Rocket AI Fund", "Rocket AI Trader", "stock-agent-rocket-fund.md", "claude-fable-5-1"),
 }
@@ -197,8 +197,9 @@ for k, (task, portfolio, account, memfile, model) in sorted(FUNDS.items()):
           _starts == 1 and _ends == 1,
           "%d bytes" % size if (_starts == 1 and _ends == 1)
           else "%d bytes; %d start / %d end delimiter lines" % (size, _starts, _ends))
-    if size > 50000:
-        warn("%s memory file over MEMORY_FILE_MAX_BYTES" % k, "%d bytes" % size)
+    _cap = 150000 if k == "ai" else 50000   # ai raised 2026-10-11 (file exempt from condense)
+    if size > _cap:
+        warn("%s memory file over MEMORY_FILE_MAX_BYTES (%d)" % (k, _cap), "%d bytes" % size)
     try:
         held = {x["ticker"] for x in api("/api/portfolios/" + urllib.parse.quote(portfolio)).get("positions") or []}
         missing = [x for x in sorted(held) if not re.search(r"\b%s\b" % re.escape(x), t)]
