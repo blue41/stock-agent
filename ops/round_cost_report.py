@@ -18,7 +18,7 @@ the same day; the baseline comparison adds them together.
 Usage:
   python3 ops/round_cost_report.py [--days 10] [--task ai-trading-bold] [--source cowork|claude-code|all]
 """
-import argparse, collections, glob, json, os, re, time
+import argparse, datetime, collections, glob, json, os, re, time
 
 BASE = glob.glob(os.path.expanduser(
     "~/Library/Application Support/Claude/local-agent-mode-sessions/*/*"))
@@ -46,7 +46,12 @@ def task_name(session_dir):
 
 
 def usage_of_files(files):
+    # One API message can be written to the transcript as several lines (one per content
+    # block: thinking, text, tool_use), each carrying the SAME usage. Fable 5.1 emits
+    # 3-5 blocks per message, so counting every line overstated Rocket 2.5-3x on
+    # 2026-10-15/16. Count each message id once.
     tok = turns = peak = 0
+    seen = set()
     for f in files:
         try:
             lines = open(f, errors="ignore").read().splitlines()
@@ -62,6 +67,10 @@ def usage_of_files(files):
             u = (o.get("message") or {}).get("usage") or o.get("usage")
             if not isinstance(u, dict):
                 continue
+            mid = (o.get("message") or {}).get("id") or o.get("uuid")
+            if mid in seen:
+                continue
+            seen.add(mid)
             ctx = ((u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
                    + (u.get("cache_read_input_tokens") or 0))
             tok += ctx + (u.get("output_tokens") or 0)
@@ -144,8 +153,11 @@ def main():
     ap.add_argument("--task", default="ai-trading")
     ap.add_argument("--source", choices=["cowork", "claude-code", "all"], default="all")
     a = ap.parse_args()
-    cut = time.time() - a.days * 86400
-
+    # Calendar days, not a rolling N*24h window: --days 1 = today, --days 2 = yesterday
+    # and today. The rolling cut made the first row a partial day (2026-10-11: 19 of 24
+    # runs showed for Oct 6 and read like missed rounds).
+    _today = datetime.date.today()
+    cut = time.mktime((_today - datetime.timedelta(days=a.days - 1)).timetuple())
     sources = []
     if a.source in ("cowork", "all"):
         sources.append(("cowork", cowork_runs(cut, a.task)))

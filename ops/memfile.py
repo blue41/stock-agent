@@ -30,7 +30,7 @@ CANONICAL_DIR = os.path.expanduser("~/Documents/Documents - Mac/Claude/Projects/
 PROJECT_DIRS = [CANONICAL_DIR,
                 os.path.expanduser("~/Documents/Claude/Projects/Stock Finance")]
 
-FILENAME = {"ai": "stock-agent-platform.md", "steady": "stock-agent-steady-fund.md",
+FILENAME = {"ai": "stock-agent-ai-fund.md", "steady": "stock-agent-steady-fund.md",
             "cruise": "stock-agent-cruise-fund.md", "bold": "stock-agent-bold-fund.md",
             "rocket": "stock-agent-rocket-fund.md"}
 

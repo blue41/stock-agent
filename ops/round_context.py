@@ -230,6 +230,18 @@ def main():
                          % (x["ticker"], x["unrealized_pl_pct"], a.dd))
     w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
 
+    # ---- ARK disclosures (pre-market brief only; 2026-10-16) -------------
+    # ARK publishes its own trades daily; the briefs used to hunt for them through
+    # paywalled trackers. One call here, held names flagged, so STEP 2.5 never searches.
+    if rtype == "PRE-MARKET BRIEF":
+        w("")
+        try:
+            import ark_trades
+            for line in ark_trades.summary([x["ticker"] for x in pos], days=3, limit=20):
+                w(line)
+        except Exception as e:
+            w("ARK TRADES: unavailable (%s) - say so in the brief, do not search for them" % str(e)[:80])
+
     # ---- journal digest ----------------------------------------------------
     w("")
     w("TODAYS BRIEF (governing game plan, full text):")

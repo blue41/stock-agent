@@ -20,7 +20,7 @@ Usage: condense_memory.py <fund_key> [--days 3] [--per-ticker 2] [--apply]
 """
 import argparse, datetime, glob, json, os, re, shutil, sys, urllib.parse, urllib.request
 
-FUNDS = {"ai": ("stock-agent-platform.md", "AI Fund"),
+FUNDS = {"ai": ("stock-agent-ai-fund.md", "AI Fund"),
          "steady": ("stock-agent-steady-fund.md", "Steady AI Fund"),
          "cruise": ("stock-agent-cruise-fund.md", "Cruise AI Fund"),
          "bold": ("stock-agent-bold-fund.md", "Bold AI Fund"),
@@ -62,14 +62,9 @@ def main():
     tickers = held_tickers(portfolio)
     cutoff = (datetime.date.today() - datetime.timedelta(days=a.days)).isoformat()
 
-    # The AI Fund's MEMORY_FILE is stock-agent-platform.md - the SHARED platform
-    # reference that every sibling fund links to as [[stock-agent-platform]]. It holds
-    # operating instructions, not a per-fund level registry, and condensing it would
-    # damage knowledge four other tasks depend on. Refuse by name, not by accident.
-    if a.fund == "ai":
-        sys.exit("REFUSING: %s is the shared platform reference used by all five funds, "
-                 "not a per-fund history. It is not a condense target. If it has grown "
-                 "large, raise it with Ian rather than trimming it here." % fname)
+    # 2026-10-15: the AI Fund's memory was split out of the platform reference into
+    # stock-agent-ai-fund.md, so it condenses like the other four. The platform file
+    # is reference only and is not a fund key here.
 
     if L_START not in src or L_END not in src:
         sys.exit("no LESSONS LEARNED block - refusing to touch this file")
@@ -106,6 +101,11 @@ def main():
                 if re.search(r"\b%s\b" % re.escape(t), b) and per_t[t] < a.per_ticker:
                     hit = t
                     break
+        # 2026-10-16: the OPERATING NOTES block is kept whatever its age (it carries its
+        # own verified dates and its own cap; memwrite.py notes maintains it).
+        if b.strip().startswith("<!-- OPERATING NOTES START -->"):
+            keep.append(b)
+            continue
         if recent or hit:
             keep.append(b)
             if hit:
