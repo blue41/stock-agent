@@ -66,6 +66,32 @@ def get(path, token=None, timeout=12):
         return json.loads(r.read().decode())
 
 
+# --- first-lot cost (DRAWDOWN_ANCHOR first_lot, 2026-10-16) ----------------------
+# Average cost falls with every averaged-down add, so a drawdown line measured from it
+# moves down with the adds. The first lot of the CURRENT position (the buy that took it
+# from zero) does not move. Pure function + one fetch so the math is unit-testable.
+def first_lot_from(trades):
+    """ticker -> fill price of the lot that opened the position currently held.
+    `trades` are dicts with ticker/side/quantity/price/executed_at, any order."""
+    qty, first = {}, {}
+    for t in sorted(trades, key=lambda t: t["executed_at"]):
+        k = t["ticker"]
+        q = qty.get(k, 0.0)
+        if str(t["side"]).upper() == "BUY":
+            if q <= 1e-9:
+                first[k] = float(t["price"])
+            qty[k] = q + float(t["quantity"])
+        else:
+            qty[k] = q - float(t["quantity"])
+            if qty[k] <= 1e-9:
+                first.pop(k, None)
+    return first
+
+
+def first_lot_costs(portfolio):
+    return first_lot_from(get("/api/ai/trades?fund=%s&limit=5000" % urllib.parse.quote(portfolio)))
+
+
 def ensure_server():
     for attempt in range(2):
         try:
@@ -92,6 +118,9 @@ def main():
     ap.add_argument("fund", choices=sorted(FUNDS))
     ap.add_argument("--conc", type=float, default=20.0, help="CONCENTRATION_FLAG_PCT for the active profile")
     ap.add_argument("--dd", type=float, default=15.0, help="DRAWDOWN_TRIGGER_PCT for the active profile")
+    ap.add_argument("--dd-anchor", choices=["average_cost", "first_lot"], default="average_cost",
+                    help="DRAWDOWN_ANCHOR: measure the drawdown from the platform's average cost, "
+                         "or from the fill of the lot that opened the position (adds never move it)")
     ap.add_argument("--journal", type=int, default=8, help="how many journal entries to scan")
     ap.add_argument("--tldr", type=int, default=6,
                     help="how many recent note entries to show a TL;DR for "
@@ -213,21 +242,40 @@ def main():
     except Exception:
         w("SPY today: unavailable")
 
-    w("POSITIONS (ticker qty avg->px  P/L%  %fund  today%):")
+    first = {}
+    if a.dd_anchor == "first_lot":
+        try:
+            first = first_lot_costs(portfolio)
+            w("DRAWDOWN_ANCHOR first_lot: the drawdown line is measured from each position's FIRST-lot fill "
+              "(first@ / fromFirst% below), not average cost - averaging down never moves it.")
+        except Exception as e:
+            w("FIRST-LOT COST: unavailable (%s) - drawdown measured from average cost this round, say so"
+              % str(e)[:60])
+    w("POSITIONS (ticker qty avg->px  P/L%  %fund  today%" + ("  first@  fromFirst%" if first else "") + "):")
     flags = []
     for x in pos:
         pct_fund = 100.0 * x["market_value"] / tv if tv else 0
         pc = x.get("previous_close") or x["price"]
         today_pct = 100.0 * (x["price"] - pc) / pc if pc else 0
-        w("  %-6s %8.2f  %9.2f -> %9.2f  %+7.2f%%  %5.1f%%  %+6.2f%%"
-          % (x["ticker"], x["quantity"], x["avg_cost"], x["price"],
-             x["unrealized_pl_pct"], pct_fund, today_pct))
+        line = ("  %-6s %8.2f  %9.2f -> %9.2f  %+7.2f%%  %5.1f%%  %+6.2f%%"
+                % (x["ticker"], x["quantity"], x["avg_cost"], x["price"],
+                   x["unrealized_pl_pct"], pct_fund, today_pct))
+        dd_pct, dd_from = x["unrealized_pl_pct"], "cost"
+        if first:
+            fl = first.get(x["ticker"])
+            if fl:
+                fl_pct = 100.0 * (x["price"] - fl) / fl
+                line += "  %9.2f  %+7.2f%%" % (fl, fl_pct)
+                dd_pct, dd_from = fl_pct, "first-lot cost %.2f" % fl
+            else:
+                line += "  %9s  %8s" % ("n/a", "n/a")
+        w(line)
         if pct_fund >= a.conc:
             flags.append("%s is %.1f%% of fund (>= CONCENTRATION_FLAG_PCT %.0f) - written justification required"
                          % (x["ticker"], pct_fund, a.conc))
-        if x["unrealized_pl_pct"] <= -a.dd:
-            flags.append("%s is %.1f%% from cost (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
-                         % (x["ticker"], x["unrealized_pl_pct"], a.dd))
+        if dd_pct <= -a.dd:
+            flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
+                         % (x["ticker"], dd_pct, dd_from, a.dd))
     w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
 
     # ---- ARK disclosures (pre-market brief only; 2026-10-16) -------------

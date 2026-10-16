@@ -161,6 +161,22 @@ check("ark_trades.py returns a disclosure day or says unavailable",
 check("round_context prints ARK block on brief rounds",
       "ark_trades.summary" in open(os.path.join(OPS, "round_context.py")).read())
 
+# 2026-10-16: audit decisions - first-lot drawdown anchor (Rocket) and trim-to-fund (Bold).
+_tr = [{"ticker": "X", "side": "BUY", "quantity": 10, "price": 100, "executed_at": "2026-01-01T10:00"},
+       {"ticker": "X", "side": "BUY", "quantity": 10, "price": 80, "executed_at": "2026-01-02T10:00"},
+       {"ticker": "Y", "side": "BUY", "quantity": 5, "price": 50, "executed_at": "2026-01-01T10:00"},
+       {"ticker": "Y", "side": "SELL", "quantity": 5, "price": 40, "executed_at": "2026-01-03T10:00"},
+       {"ticker": "Y", "side": "BUY", "quantity": 5, "price": 30, "executed_at": "2026-01-04T10:00"},
+       {"ticker": "Z", "side": "BUY", "quantity": 5, "price": 20, "executed_at": "2026-01-01T10:00"},
+       {"ticker": "Z", "side": "SELL", "quantity": 2, "price": 25, "executed_at": "2026-01-02T10:00"}]
+check("first-lot cost ignores averaged-down adds, resets after a flat, survives a partial trim",
+      RC.first_lot_from(_tr) == {"X": 100.0, "Y": 30.0, "Z": 20.0}, str(RC.first_lot_from(_tr)))
+rc, out = run(["round_context.py", "rocket", "--conc", "35", "--dd", "25", "--dd-anchor", "first_lot", "--ignore-gate"])
+check("round_context --dd-anchor first_lot prints first-lot columns",
+      rc == 0 and "DRAWDOWN_ANCHOR first_lot" in out and "first@" in out, "%d bytes" % len(out))
+rc, out = run(["round_context.py", "rocket", "--conc", "35", "--dd", "25", "--ignore-gate"])
+check("round_context default anchor stays average cost", rc == 0 and "first@" not in out)
+
 # 2026-10-16: memwrite length caps (pure helpers, no file touched)
 import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("memwrite", os.path.join(OPS, "memwrite.py"))
