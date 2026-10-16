@@ -5,9 +5,13 @@ Usage:  python3 ops/notify.py <fund_key> <payload.json>
         python3 ops/notify.py --selftest
 
 payload.json:
-  {"subject_en": "...", "body_en": "...",
+  {"kind": "trade|brief|wrap|retro",
+   "subject_en": "...", "body_en": "...",
    "subject_ja": "...", "body_ja": "...",
    "body_zh": "..."}
+
+email-ja goes out on trade notifications only (see ja_skip_reason); on a
+brief, wrap or retro it prints SKIPPED and is never a fallback channel.
 
 Replaces the old per-channel sequence (two Mail AppleScripts + a curl), and
 DELETES the payload file when done so a stale copy is never picked up by a
@@ -92,6 +96,40 @@ def mail_alive():
     ok, out = _osa('with timeout of %d seconds\n tell application "Mail" to get name\nend timeout\n'
                    % MAIL_PROBE_SECS, MAIL_PROBE_SECS + 5)
     return ok, out
+
+
+# 2026-10-15 Ian: the Japanese recipient gets trade (buy/sell) notifications only -
+# no pre-market brief, post-close wrap or daily retro. Enforced here, not just in
+# the prompts, because the prompts' ENABLED flags are read by the model only.
+JA_TRADES_ONLY = _CFG.get("email_ja_trades_only", True)
+_NON_TRADE_SUBJECTS = (("brief", "pre-market brief"), ("wrap", "post-close wrap"),
+                       ("retro", "daily retro"))
+
+
+def payload_kind(p):
+    """trade | brief | wrap | retro. Uses the payload's "kind"; without one it is
+    inferred from subject_en (the subject conventions are fixed in every prompt).
+    An unrecognised subject counts as a trade - better one extra email than a
+    dropped trade notice."""
+    k = str(p.get("kind") or "").strip().lower()
+    if k:
+        return k
+    s = (p.get("subject_en") or "").lower()
+    for kind, words in _NON_TRADE_SUBJECTS:
+        if words in s:
+            return kind
+    return "trade"
+
+
+def ja_skip_reason(p):
+    """Why email-ja is not sent for this payload, or None to send it."""
+    if not RECIPIENT_JA:
+        return "no email_ja in notify_config.json"
+    if JA_TRADES_ONLY and payload_kind(p) != "trade":
+        return "trades only; this is a %s" % payload_kind(p)
+    if not (p.get("body_ja") or "").strip():
+        return "no Japanese body in the payload"
+    return None
 
 
 def send_mail(to, subject, body, mode="send"):
@@ -421,8 +459,13 @@ def main():
 
     results = []
     fallback = []   # channels the round must re-send via the Gmail connector
-    mails = [("email-en", "en", RECIPIENT_EN, p.get("subject_en") or label, p.get("body_en") or ""),
-             ("email-ja", "ja", RECIPIENT_JA, p.get("subject_ja") or label, p.get("body_ja") or "")]
+    mails = [("email-en", "en", RECIPIENT_EN, p.get("subject_en") or label, p.get("body_en") or "")]
+    ja_skip = ja_skip_reason(p)
+    if ja_skip:
+        # Skipped up front so ja can never land in the fallback list.
+        results.append("email-ja (%s): SKIPPED (%s)" % (RECIPIENT_JA, ja_skip))
+    else:
+        mails.append(("email-ja", "ja", RECIPIENT_JA, p.get("subject_ja") or label, p.get("body_ja") or ""))
     alive, why = (True, "") if mode == "dry" else mail_alive()
     handed = []
     for tag, code, to, subj, body in mails:
