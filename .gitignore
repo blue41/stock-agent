@@ -20,6 +20,8 @@ ops/.notify_alert_state.json
 ops/*.tmp
 ops/*.log
 ops/.dashboard_snapshot.json
+# AI Fund round working files (wrap / notification drafts, memory status lines).
+.ai-fund-tmp/
 
 # Local data
 *.db
