@@ -204,13 +204,9 @@ def stage_condense(k):
     live, _ = memfile.resolve(k, verbose=False)
     before = open(live, "rb").read()
     rc, out = run(["condense_memory.py", k, "--days", "3", "--per-ticker", "1"])
-    if k == "ai":
-        check("%-7s condense: refuses the shared platform file by name" % k,
-              "refus" in out.lower() or "never" in out.lower() or rc != 0,
-              out.strip().split("\n")[-1][:60])
-    else:
-        check("%-7s condense: dry run reports a plan" % k,
-              rc == 0 and "dry run" in out)
+    # 2026-10-15: all five funds condense (AI Fund memory split out of the platform file).
+    check("%-7s condense: dry run reports a plan" % k,
+          rc == 0 and "dry run" in out)
     check("%-7s condense: dry run left the file byte-identical" % k,
           open(live, "rb").read() == before)
 

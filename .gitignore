@@ -49,3 +49,10 @@ DerivedData/
 # Generated eval packs, ground truth and model answers (eval_pack/eval_grade
 # working data; contains recipient addresses).
 ops/evals/
+
+# Day-P/L baseline pin (market.pinned_previous_close), notify per-call results, Mail hand-off lock,
+# anomaly-export state - local runtime state, not source.
+.day_baseline.json
+ops/notify_results.jsonl
+ops/.notify_mail.lock
+ops/_anomaly_last_export.json

@@ -19,7 +19,7 @@ REG = glob.glob(os.path.expanduser(
     "~/Library/Application Support/Claude/local-agent-mode-sessions/*/*/scheduled-tasks.json"))[0]
 
 FUNDS = {  # key: (task, portfolio, journal account, memory file, expected model)
-    "ai":     ("ai-trading", "AI Fund", "AI Trader", "stock-agent-platform.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
+    "ai":     ("ai-trading", "AI Fund", "AI Trader", "stock-agent-ai-fund.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
     "steady": ("ai-trading-steady", "Steady AI Fund", "Steady AI Trader", "stock-agent-steady-fund.md", None),
     "cruise": ("ai-trading-cruise", "Cruise AI Fund", "Cruise AI Trader", "stock-agent-cruise-fund.md", "claude-sonnet-5-5"),   # Ian switched it himself 2026-10-02
     "bold":   ("ai-trading-bold", "Bold AI Fund", "Bold AI Trader", "stock-agent-bold-fund.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
@@ -151,10 +151,38 @@ for k in sorted(FUNDS):
           and "FALLBACK" not in r.stdout)
     os.path.exists(payload) and os.remove(payload)
     rc, out = run(["condense_memory.py", k, "--days", "3", "--per-ticker", "1"])
-    if k == "ai":
-        check("%-7s condense refuses shared platform file" % k, rc != 0 and "REFUSING" in out)
-    else:
-        check("%-7s condense_memory.py dry run" % k, rc == 0 and "dry run" in out)
+    # 2026-10-15: the AI Fund memory was split out of the platform file; all five condense.
+    check("%-7s condense_memory.py dry run" % k, rc == 0 and "dry run" in out)
+
+# 2026-10-16: ARK disclosures come from ARK's own data via one helper, printed on brief rounds.
+rc, out = run(["ark_trades.py", "--held", "RKLB,NVDA", "--max", "3"])
+check("ark_trades.py returns a disclosure day or says unavailable",
+      rc == 0 and out.startswith("ARK TRADES"), out.split("\n")[0][:70])
+check("round_context prints ARK block on brief rounds",
+      "ark_trades.summary" in open(os.path.join(OPS, "round_context.py")).read())
+
+# 2026-10-16: memwrite length caps (pure helpers, no file touched)
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location("memwrite", os.path.join(OPS, "memwrite.py"))
+_mw = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_mw)
+_ok = "- (Oct 1) short rule one\n- (Oct 2) short rule two"
+_bad = "- " + "x" * 500 + "\n" + "\n".join("- b%d" % i for i in range(9))
+check("memwrite accepts a block within LESSON_CAP", _mw.lessons_problems(_ok) == [])
+_p = _mw.lessons_problems(_bad)
+check("memwrite flags an over-long bullet and a 10th bullet",
+      any("bullet 1 is" in x for x in _p) and any("10 bullets" in x for x in _p), "; ".join(_p)[:80])
+_t, _was = _mw.trim_note("Sentence one. " * 100)
+check("memwrite trims a long retro note with a marker",
+      _was and len(_t.encode()) <= _mw.RETRO_NOTE_MAX and "trimmed to RETRO_NOTE_MAX_BYTES" in _t)
+check("memwrite leaves a short retro note alone", _mw.trim_note("short note")[1] is False)
+_good = "- Massive /v2/aggs/ticker/X/prev works on this plan; /snapshot is 403 (verified 2026-10-16)"
+_badn = "- untagged note that is also way too long " + "y" * 300 + "\n- fine (verified 2026-10-16)"
+check("memwrite accepts a tagged note within caps", _mw.notes_problems(_good) == [])
+_q = _mw.notes_problems(_badn)
+check("memwrite flags an untagged over-long note",
+      any("no (verified" in x for x in _q) and any("note 1 is" in x for x in _q), "; ".join(_q)[:80])
+check("memwrite reports a stale note",
+      _mw.stale_notes("- old (verified 2026-08-01)", today=__import__("datetime").date(2026, 10, 16)) != [])
 
 print("\n=== 6. PROMPTS ===")
 reg = {t["id"]: t for t in json.load(open(REG))["scheduledTasks"]}
@@ -206,7 +234,7 @@ for k, (task, portfolio, account, memfile, model) in sorted(FUNDS.items()):
           _starts == 1 and _ends == 1,
           "%d bytes" % size if (_starts == 1 and _ends == 1)
           else "%d bytes; %d start / %d end delimiter lines" % (size, _starts, _ends))
-    _cap = 150000 if k == "ai" else 50000   # ai raised 2026-10-11 (file exempt from condense)
+    _cap = 50000   # all five since the 2026-10-15 split of the AI Fund memory file
     if size > _cap:
         warn("%s memory file over MEMORY_FILE_MAX_BYTES (%d)" % (k, _cap), "%d bytes" % size)
     try:
@@ -281,9 +309,10 @@ check("ai-trading has the LEVEL REGISTRY instruction", "Level registry (AI Fund)
 check("ai-trading forbids inventing a level", "NEVER invent a level to fill a blank" in ai)
 check("ai-trading keeps the DELIBERATE NO-LEVEL state", "DELIBERATE NO-LEVEL" in ai)
 check("ai-trading keeps the NO LEVEL ON RECORD state", "NO LEVEL ON RECORD" in ai)
-check("ai-trading still protects the shared platform sections",
-      "read-only to this task" in ai and "condense_memory.py on it" in ai)
-check("ai-trading may now edit its own registry section", "Yours to edit inside it" in ai)
+# 2026-10-15: the AI Fund memory file is stock-agent-ai-fund.md; the platform-file exception is gone.
+check("ai-trading uses its own memory file", "MEMORY_FILE: stock-agent-ai-fund.md" in ai)
+check("ai-trading condenses like the other four",
+      "condense_memory.py ai " in ai and "EXCEPTION FOR THIS FUND" not in ai)
 strays = []
 for k, (task, _p, _a, _m, _mo) in FUNDS.items():
     strays += glob.glob(os.path.join(SCHED, task, "*.bak-*"))

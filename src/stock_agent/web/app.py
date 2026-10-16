@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..config import load_config
-from ..data.market import MarketDataError, Quote, get_quote
+from ..data.market import MarketDataError, Quote, get_quote, pinned_previous_close
 from ..data.stream import PriceHub
 from ..db.models import TradeSide
 from ..db.session import get_session, init_engine
@@ -382,7 +382,7 @@ def _portfolio_snapshot(p) -> dict:
         if q is not None:
             if q.price is not None and math.isfinite(q.price):
                 price = q.price
-            prev_close = q.previous_close
+            prev_close = pinned_previous_close(pos.ticker, q.previous_close)
         mkt = pos.quantity * price if price is not None else None
         if mkt is not None:
             holdings += mkt
@@ -558,7 +558,7 @@ def quote(ticker: str) -> dict:
         "name": q.name,
         "price": q.price,
         "currency": q.currency,
-        "previous_close": q.previous_close,
+        "previous_close": pinned_previous_close(q.ticker, q.previous_close),
         "change": q.change,
         "change_pct": q.change_pct,
     }

@@ -287,19 +287,80 @@ def _attempt(url, key, payload):
     success string on ok, or str(exception) on failure; body is the raw
     HTTP response body on failure (used to find the ngrok error code)."""
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("x-api-key", key)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return True, "sent (HTTP %d)" % r.status, None
-    except Exception as e:
-        body = ""
+    # 2026-10-16: transient faults get a short backoff. 502/503/504 are the tunnel or the
+    # bot restarting; 429 is retried UNLESS the body carries LINE's own monthly-quota text,
+    # which no retry can fix. Three attempts at most so a round never stalls on notify.
+    delays = (2, 5, 10)
+    for i in range(len(delays)):
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("x-api-key", key)
         try:
-            body = e.read().decode("utf-8", "ignore")[:4000]
-        except Exception:
-            pass
-        return False, str(e)[:120], body
+            with urllib.request.urlopen(req, timeout=30) as r:
+                note = " (after %d retries)" % i if i else ""
+                return True, "sent (HTTP %d)%s" % (r.status, note), None
+        except Exception as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "ignore")[:4000]
+            except Exception:
+                pass
+            code = getattr(e, "code", None)
+            transient = code in (502, 503, 504) or (code == 429 and "monthly limit" not in body.lower())
+            if transient and i < len(delays) - 1:
+                time.sleep(delays[i])
+                continue
+            note = " (gave up after %d attempts)" % (i + 1) if i else ""
+            return False, str(e)[:120] + note, body
+
+
+# --- Mail hand-off lock (2026-10-16) ------------------------------------------
+# Four funds post their wrap at the same minute; concurrent AppleScript hand-offs to Mail
+# were the suspected cause of the lost-output / stuck-outbox cases. One sender at a time.
+_MAIL_LOCK_PATH = os.path.join(OPS_DIR, ".notify_mail.lock")
+_MAIL_LOCK_WAIT = 90
+
+
+def _acquire_mail_lock():
+    """Returns (fd, note). Never blocks longer than _MAIL_LOCK_WAIT; on timeout the send
+    goes ahead unlocked and the note says so, because a missed email is worse than a race."""
+    import fcntl
+    fd = open(_MAIL_LOCK_PATH, "a+")
+    deadline = time.time() + _MAIL_LOCK_WAIT
+    waited = 0
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, ("mail lock acquired after %ds" % waited if waited else "")
+        except OSError:
+            if time.time() > deadline:
+                return fd, "mail lock NOT acquired within %ds - sending anyway" % _MAIL_LOCK_WAIT
+            time.sleep(2)
+            waited += 2
+
+
+def _release_mail_lock(fd):
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        fd.close()
+    except Exception:
+        pass
+
+
+_RESULTS_PATH = os.path.join(OPS_DIR, "notify_results.jsonl")
+
+
+def _record(key, label, mode, p, results):
+    """One JSON line per notify call, so delivery can be verified when stdout is lost."""
+    try:
+        rec = {"ts": datetime.now().isoformat(timespec="seconds"), "fund": key, "label": label,
+               "mode": mode, "kind": payload_kind(p), "subject_en": (p.get("subject_en") or "")[:120],
+               "results": results}
+        with open(_RESULTS_PATH, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + chr(10))
+    except Exception as e:
+        results.append("WARNING: could not write notify_results.jsonl (%s)" % e)
 
 
 def _diagnose(raw, body, url, cfg_path):
@@ -470,6 +531,9 @@ def main():
         results.append("email-ja (%s): SKIPPED (%s)" % (RECIPIENT_JA, ja_skip))
     else:
         mails.append(("email-ja", "ja", RECIPIENT_JA, p.get("subject_ja") or label, p.get("body_ja") or ""))
+    _lock_fd, _lock_note = (None, "") if mode == "dry" else _acquire_mail_lock()
+    if _lock_note:
+        results.append("mail: " + _lock_note)
     alive, why = (True, "") if mode == "dry" else mail_alive()
     handed = []
     for tag, code, to, subj, body in mails:
@@ -495,6 +559,8 @@ def main():
                 fallback.append(code)
             else:
                 results.append("%s (%s): sent (confirmed: left Mail's outbox)" % (tag, to))
+    if _lock_fd is not None:
+        _release_mail_lock(_lock_fd)
     if fallback:
         results.append("EMAIL FALLBACK NEEDED: %s - send these with the Gmail connector "
                        "send_message (NOT create_draft), using %s from the payload"
@@ -503,12 +569,14 @@ def main():
     results.append("webhook-zh: %s" % send_webhook(p.get("body_zh") or "", mode, label))
 
     if mode == "dry":
+        _record(key, label, mode, p, results)
         print("NOTIFY DRY RUN for %s (payload kept):" % label)
         for r in results:
             print("  " + r)
         return
     if fallback:
         results.append("payload file KEPT at %s for the Gmail fallback - delete it after sending" % path)
+        _record(key, label, mode, p, results)
         print("NOTIFY RESULTS for %s:" % label)
         for r in results:
             print("  " + r)
@@ -518,6 +586,7 @@ def main():
         results.append("payload file removed")
     except Exception as e:
         results.append("WARNING: could not remove payload %s (%s) - delete it so a later round does not reuse it" % (path, e))
+    _record(key, label, mode, p, results)
     print("NOTIFY RESULTS for %s:" % label)
     for r in results:
         print("  " + r)

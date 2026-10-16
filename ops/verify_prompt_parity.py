@@ -24,10 +24,7 @@ CHECKS = [
     ("history.py escape hatch",      lambda t, k: ("history.py %s " % k) in t, None),
     ("never-skip-a-check rule",      lambda t, k: "NEVER let a thin digest" in t, None),
     ("connector output discipline",  lambda t, k: "CONNECTOR OUTPUT DISCIPLINE" in t, None),
-    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t,
-                                     ["steady", "cruise", "bold", "rocket"]),
-    # 2026-10-11: Ian raised the AI Fund cap to 150000 (its file is exempt from condense).
-    ("ai: MEMORY_FILE_MAX_BYTES 150000", lambda t, k: "MEMORY_FILE_MAX_BYTES: 150000" in t, ["ai"]),
+    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t, None),
     ("retro --tldr args",            lambda t, k: "--tldr 12" in t, None),
     # 2026-09-24: the email fallback SENDS via Gmail (drafts sat unsent Sep 22-23),
     # and only when notify.py confirms Mail did not deliver.
@@ -47,9 +44,17 @@ CHECKS = [
     ("no inline ngrok URL",          lambda t, k: "ngrok-free.app" not in t, None),
     ("404 = dead tunnel wording",    lambda t, k: "TUNNEL IS OFFLINE" in t, None),
     # deliberately fund-specific
-    ("retro calls condense_memory",  lambda t, k: "condense_memory.py %s " % k in t,
-     ["steady", "cruise", "bold", "rocket"]),
-    ("ai: condense EXCEPTION",       lambda t, k: "EXCEPTION FOR THIS FUND" in t, ["ai"]),
+    ("retro calls condense_memory",  lambda t, k: "condense_memory.py %s " % k in t, None),
+    # 2026-10-16: length enforcement - condense on every retro, caps named in the prompt.
+    ("condense on EVERY retro",       lambda t, k: "On EVERY DAILY RETRO round, condense it" in t, None),
+    ("LESSON_BULLET_MAX_BYTES 400",   lambda t, k: "LESSON_BULLET_MAX_BYTES 400" in t, None),
+    ("RETRO_NOTE_MAX_BYTES 800",      lambda t, k: "RETRO_NOTE_MAX_BYTES 800" in t, None),
+    # 2026-10-16: OPERATING NOTES block - knob, STEP 2 read, retro maintenance step with the fund key.
+    ("OPERATING_NOTES knob",          lambda t, k: "- OPERATING_NOTES: on" in t, None),
+    ("STEP 2 reads operating notes",  lambda t, k: "and its OPERATING NOTES block" in t, None),
+    ("retro maintains notes (own key)", lambda t, k: ("memwrite.py notes %s " % k) in t, None),
+    # 2026-10-15: the AI Fund condense EXCEPTION is gone (memory split out of the platform file).
+    ("no condense EXCEPTION left",   lambda t, k: "EXCEPTION FOR THIS FUND" not in t, None),
     ("ai: level registry bootstrap", lambda t, k: "Level registry (AI Fund)" in t, ["ai"]),
     ("ai: no-invented-level rule",   lambda t, k: "NEVER invent a level to fill a blank" in t, ["ai"]),
     # things that must be GONE

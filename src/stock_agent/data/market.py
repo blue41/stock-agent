@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime
+import os
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
@@ -182,6 +183,56 @@ def get_quote(ticker: str) -> Quote:
         previous_close=prev_close,
         as_of=as_of,
     )
+
+
+# --- Day baseline pin (2026-10-16) -------------------------------------------
+# previous_close came from whichever provider answered (Finnhub pc, else Yahoo fast_info),
+# per ticker per call, so the day-P/L baseline could flip between calls. Pin the first
+# value seen for each ticker on each ET trading day and serve the pin for the rest of it.
+_PIN_PATH = os.environ.get(
+    "STOCK_AGENT_DAY_PIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".day_baseline.json"))
+_PIN: dict[str, float] = {}
+_PIN_DAY: str | None = None
+
+
+def _et_today() -> str:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def _pin_load(day: str) -> None:
+    global _PIN, _PIN_DAY
+    if _PIN_DAY == day:
+        return
+    _PIN, _PIN_DAY = {}, day
+    try:
+        import json
+        with open(_PIN_PATH) as f:
+            saved = json.load(f)
+        if saved.get("day") == day:
+            _PIN = {k: float(v) for k, v in saved.get("pins", {}).items()}
+    except Exception:
+        pass
+
+
+def pinned_previous_close(ticker: str, observed: float | None) -> float | None:
+    day = _et_today()
+    _pin_load(day)
+    t = ticker.strip().upper()
+    if t in _PIN:
+        return _PIN[t]
+    if observed is None or not math.isfinite(observed):
+        return observed
+    _PIN[t] = float(observed)
+    try:
+        import json
+        tmp = _PIN_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"day": day, "pins": _PIN}, f)
+        os.replace(tmp, _PIN_PATH)
+    except Exception:
+        pass
+    return _PIN[t]
 
 
 def get_history(ticker: str, start: date, end: date):
