@@ -1104,6 +1104,12 @@ def test_api_context_reports_the_whole_fleet(tmp_path, monkeypatch):
     monkeypatch.setenv("STOCK_AGENT_DB", str(tmp_path / "ctx.db"))
     monkeypatch.setattr(db_session, "_engine", None)
     monkeypatch.setattr(db_session, "_SessionLocal", None)
+    # The day-P/L pin (2026-10-16) is process state backed by a repo-root file; keep the
+    # live pins out of the test so the quote stub's previous_close is what gets served.
+    from stock_agent.data import market
+    monkeypatch.setattr(market, "_PIN_PATH", str(tmp_path / "pins.json"))
+    monkeypatch.setattr(market, "_PIN", {})
+    monkeypatch.setattr(market, "_PIN_DAY", None)
     # No network in tests: every price the endpoint asks for comes from here.
     monkeypatch.setattr(
         web,

@@ -53,6 +53,16 @@ CHECKS = [
     ("OPERATING_NOTES knob",          lambda t, k: "- OPERATING_NOTES: on" in t, None),
     ("STEP 2 reads operating notes",  lambda t, k: "and its OPERATING NOTES block" in t, None),
     ("retro maintains notes (own key)", lambda t, k: ("memwrite.py notes %s " % k) in t, None),
+    # 2026-10-16: audit decisions - DRAWDOWN_ANCHOR (rocket first_lot) and TRIM_TO_FUND (bold on).
+    ("DRAWDOWN_ANCHOR knob",          lambda t, k: "- DRAWDOWN_ANCHOR: " in t, None),
+    ("  ...rocket first_lot",         lambda t, k: "- DRAWDOWN_ANCHOR: first_lot" in t, ["rocket"]),
+    ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
+    ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
+    ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),
+    ("TRIM_TO_FUND knob",             lambda t, k: "- TRIM_TO_FUND: " in t, None),
+    ("  ...bold on",                  lambda t, k: "- TRIM_TO_FUND: on" in t, ["bold"]),
+    ("  ...others off",               lambda t, k: "- TRIM_TO_FUND: off" in t, ["ai", "steady", "cruise", "rocket"]),
+    ("  ...condition (f) present",    lambda t, k: "(f) TRIM_TO_FUND (when on)" in t, None),
     # 2026-10-15: the AI Fund condense EXCEPTION is gone (memory split out of the platform file).
     ("no condense EXCEPTION left",   lambda t, k: "EXCEPTION FOR THIS FUND" not in t, None),
     ("ai: level registry bootstrap", lambda t, k: "Level registry (AI Fund)" in t, ["ai"]),
