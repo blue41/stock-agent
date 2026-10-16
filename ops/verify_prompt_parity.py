@@ -32,6 +32,11 @@ CHECKS = [
                                                   and "FALLBACK: Gmail connector create_draft" not in t, None),
     ("fallback keyed to notify.py line", lambda t, k: "EMAIL FALLBACK NEEDED" in t, None),
     ("no improvised probe emails",       lambda t, k: "never send test, probe or diagnostic emails" in t, None),
+    # 2026-10-15: Japanese email on trades only (notify.py enforces it too).
+    ("ja email trades only (Oct 15)",  lambda t, k: "JAPANESE EMAIL IS TRADES ONLY" in t
+                                                  and "TRIGGERS: trade executed only" in t, None),
+    ("  ...payload carries kind",      lambda t, k: '\\"kind\\": \\"trade|brief|wrap|retro\\"' in t, None),
+    ("  ...no JA wrap subject",        lambda t, k: "引け後まとめ" not in t, None),
     ("zh URL via notify_config",     lambda t, k: "notify_config.json" in t, None),
     ("no inline ngrok URL",          lambda t, k: "ngrok-free.app" not in t, None),
     ("404 = dead tunnel wording",    lambda t, k: "TUNNEL IS OFFLINE" in t, None),
