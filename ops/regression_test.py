@@ -140,6 +140,15 @@ for k in sorted(FUNDS):
                        cwd=OPS, env=env, timeout=60)
     check("%-7s notify.py (dry, sends nothing)" % k,
           r.returncode == 0 and "DRY RUN" in r.stdout and "email-en" in r.stdout)
+    # 2026-10-15: Japanese email is trades only - a wrap must skip it and never offer a ja fallback.
+    open(payload, "w").write(json.dumps({"kind": "wrap", "subject_en": "t", "body_en": "b",
+                                         "subject_ja": "t", "body_ja": "b", "body_zh": "b"}))
+    r = subprocess.run([sys.executable, "notify.py", k, payload], capture_output=True, text=True,
+                       cwd=OPS, env=env, timeout=60)
+    ja = [l for l in r.stdout.splitlines() if "email-ja" in l]
+    check("%-7s notify.py skips ja on a wrap" % k,
+          r.returncode == 0 and len(ja) == 1 and "SKIPPED (trades only" in ja[0]
+          and "FALLBACK" not in r.stdout)
     os.path.exists(payload) and os.remove(payload)
     rc, out = run(["condense_memory.py", k, "--days", "3", "--per-ticker", "1"])
     if k == "ai":

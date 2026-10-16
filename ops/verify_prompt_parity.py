@@ -38,6 +38,11 @@ CHECKS = [
     ("repeat-add pause rule (Oct 3)",  lambda t, k: "REPEAT-ADD PAUSE (standing instruction from Ian, Oct 3 2026" in t, None),
     ("held rounds write nothing (Oct 3)", lambda t, k: "MEMORY_FILE ON HELD ROUNDS (standing instruction from Ian, Oct 3 2026)" in t, None),
     ("  ...single Last-intraday line", lambda t, k: "Last intraday status:" in t, None),
+    # 2026-10-15: Japanese email on trades only (notify.py enforces it too).
+    ("ja email trades only (Oct 15)",  lambda t, k: "JAPANESE EMAIL IS TRADES ONLY" in t
+                                                  and "TRIGGERS: trade executed only" in t, None),
+    ("  ...payload carries kind",      lambda t, k: '\\"kind\\": \\"trade|brief|wrap|retro\\"' in t, None),
+    ("  ...no JA wrap subject",        lambda t, k: "引け後まとめ" not in t, None),
     ("zh URL via notify_config",     lambda t, k: "notify_config.json" in t, None),
     ("no inline ngrok URL",          lambda t, k: "ngrok-free.app" not in t, None),
     ("404 = dead tunnel wording",    lambda t, k: "TUNNEL IS OFFLINE" in t, None),
