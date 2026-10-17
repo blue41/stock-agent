@@ -27,8 +27,11 @@ SCHED_RE = re.compile(r'<scheduled-task name="([^"]+)"')
 
 # Measured 2026-09-08..11, BEFORE the 2026-09-13 changes (one-call round context,
 # notify in one call, condensed memory files). Mean billed tokens per weekday.
-BASELINE = {"ai-trading": 67_050_000, "ai-trading-bold": 93_760_000,
-            "ai-trading-cruise": 78_510_000, "ai-trading-rocket": 57_350_000}
+# Recounted 2026-10-16 with the message-deduped counter (ops/baseline_recompute.py,
+# from the run-archive): the earlier constants (67.05M / 93.76M / 78.51M / 57.35M)
+# were counted once per transcript line and ran 1.7-2.1x high.
+BASELINE = {"ai-trading": 39_640_000, "ai-trading-bold": 47_710_000,
+            "ai-trading-cruise": 37_170_000, "ai-trading-rocket": 31_760_000}
 BASELINE_RUNS = 24
 
 
