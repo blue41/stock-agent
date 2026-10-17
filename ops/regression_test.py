@@ -176,6 +176,9 @@ check("round_context --dd-anchor first_lot prints first-lot columns",
       rc == 0 and "DRAWDOWN_ANCHOR first_lot" in out and "first@" in out, "%d bytes" % len(out))
 rc, out = run(["round_context.py", "rocket", "--conc", "35", "--dd", "25", "--ignore-gate"])
 check("round_context default anchor stays average cost", rc == 0 and "first@" not in out)
+rc, out = run(["round_context.py", "rocket", "--conc", "35", "--dd", "25", "--dd-anchor", "stricter", "--ignore-gate"])
+check("round_context --dd-anchor stricter prints columns and names the stricter line",
+      rc == 0 and "DRAWDOWN_ANCHOR stricter" in out and "first@" in out, "%d bytes" % len(out))
 
 # 2026-10-16: memwrite length caps (pure helpers, no file touched)
 import importlib.util as _ilu
