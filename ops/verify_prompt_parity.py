@@ -55,7 +55,11 @@ CHECKS = [
     ("retro maintains notes (own key)", lambda t, k: ("memwrite.py notes %s " % k) in t, None),
     # 2026-10-16: audit decisions - DRAWDOWN_ANCHOR (rocket first_lot) and TRIM_TO_FUND (bold on).
     ("DRAWDOWN_ANCHOR knob",          lambda t, k: "- DRAWDOWN_ANCHOR: " in t, None),
-    ("  ...rocket first_lot",         lambda t, k: "- DRAWDOWN_ANCHOR: first_lot" in t, ["rocket"]),
+    ("  ...rocket stricter",          lambda t, k: "- DRAWDOWN_ANCHOR: stricter" in t, ["rocket"]),
+    ("  ...knob offers stricter",     lambda t, k: "average_cost | first_lot | stricter" in t, None),
+    # 2026-10-16 evening: the repeat-add pause lifts on price recovery only (a REAFFIRM no longer re-arms it).
+    ("pause lifts on recovery only",  lambda t, k: "PAUSE LIFTS ON PRICE RECOVERY" in t and "REAFFIRM lifts the pause" not in t, None),
+    ("  ...MOVE carries the count",   lambda t, k: "MOVE to a LOWER band carries the paused count" in t, None),
     ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
     ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
     ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),

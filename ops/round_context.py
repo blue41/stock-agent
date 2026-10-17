@@ -118,7 +118,7 @@ def main():
     ap.add_argument("fund", choices=sorted(FUNDS))
     ap.add_argument("--conc", type=float, default=20.0, help="CONCENTRATION_FLAG_PCT for the active profile")
     ap.add_argument("--dd", type=float, default=15.0, help="DRAWDOWN_TRIGGER_PCT for the active profile")
-    ap.add_argument("--dd-anchor", choices=["average_cost", "first_lot"], default="average_cost",
+    ap.add_argument("--dd-anchor", choices=["average_cost", "first_lot", "stricter"], default="average_cost",
                     help="DRAWDOWN_ANCHOR: measure the drawdown from the platform's average cost, "
                          "or from the fill of the lot that opened the position (adds never move it)")
     ap.add_argument("--journal", type=int, default=8, help="how many journal entries to scan")
@@ -243,11 +243,16 @@ def main():
         w("SPY today: unavailable")
 
     first = {}
-    if a.dd_anchor == "first_lot":
+    if a.dd_anchor in ("first_lot", "stricter"):
         try:
             first = first_lot_costs(portfolio)
-            w("DRAWDOWN_ANCHOR first_lot: the drawdown line is measured from each position's FIRST-lot fill "
-              "(first@ / fromFirst% below), not average cost - averaging down never moves it.")
+            if a.dd_anchor == "first_lot":
+                w("DRAWDOWN_ANCHOR first_lot: the drawdown line is measured from each position's FIRST-lot fill "
+                  "(first@ / fromFirst% below), not average cost - averaging down never moves it.")
+            else:
+                w("DRAWDOWN_ANCHOR stricter: the drawdown line is measured from average cost OR the FIRST-lot fill "
+                  "(first@ / fromFirst% below), whichever is further below - averaging down never loosens it, "
+                  "and neither does averaging up. RULE FLAGS say which one fired.")
         except Exception as e:
             w("FIRST-LOT COST: unavailable (%s) - drawdown measured from average cost this round, say so"
               % str(e)[:60])
@@ -266,7 +271,10 @@ def main():
             if fl:
                 fl_pct = 100.0 * (x["price"] - fl) / fl
                 line += "  %9.2f  %+7.2f%%" % (fl, fl_pct)
-                dd_pct, dd_from = fl_pct, "first-lot cost %.2f" % fl
+                if a.dd_anchor == "first_lot" or fl_pct <= x["unrealized_pl_pct"]:
+                    dd_pct, dd_from = fl_pct, "first-lot cost %.2f%s" % (fl, " (the stricter of the two)" if a.dd_anchor == "stricter" else "")
+                else:
+                    dd_from = "cost (the stricter of the two; first lot %.2f is the looser line)" % fl
             else:
                 line += "  %9s  %8s" % ("n/a", "n/a")
         w(line)
