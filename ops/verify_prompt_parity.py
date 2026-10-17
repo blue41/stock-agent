@@ -60,6 +60,9 @@ CHECKS = [
     # 2026-10-16 evening: the repeat-add pause lifts on price recovery only (a REAFFIRM no longer re-arms it).
     ("pause lifts on recovery only",  lambda t, k: "PAUSE LIFTS ON PRICE RECOVERY" in t and "REAFFIRM lifts the pause" not in t, None),
     ("  ...MOVE carries the count",   lambda t, k: "MOVE to a LOWER band carries the paused count" in t, None),
+    # 2026-10-16: the prompts name the Claude Code tool directly; the Cowork-era name is gone.
+    ("ACCESS_CHANNEL = local tool",    lambda t, k: "- ACCESS_CHANNEL: mcp__Control_your_Mac__osascript" in t, None),
+    ("  ...no Cowork-era tool name",   lambda t, k: t.count("mcp__remote-devices__") == 1, None),   # only the historical note on the knob line
     ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
     ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
     ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),
