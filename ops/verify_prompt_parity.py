@@ -63,6 +63,11 @@ CHECKS = [
     # 2026-10-16: the prompts name the Claude Code tool directly; the Cowork-era name is gone.
     ("ACCESS_CHANNEL = local tool",    lambda t, k: "- ACCESS_CHANNEL: mcp__Control_your_Mac__osascript" in t, None),
     ("  ...no Cowork-era tool name",   lambda t, k: t.count("mcp__remote-devices__") == 1, None),   # only the historical note on the knob line
+    # 2026-10-18: NAMED_CANDIDATE - the AI Fund's brief must arm or name-and-reject one new idea each morning.
+    ("NAMED_CANDIDATE knob",          lambda t, k: "- NAMED_CANDIDATE: " in t, None),
+    ("  ...ai on",                    lambda t, k: "- NAMED_CANDIDATE: on" in t, ["ai"]),
+    ("  ...others off",               lambda t, k: "- NAMED_CANDIDATE: off" in t, ["steady", "cruise", "bold", "rocket"]),
+    ("  ...candidate line in brief",  lambda t, k: "CANDIDATE LINE (when NAMED_CANDIDATE is on" in t, None),
     ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
     ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
     ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),
