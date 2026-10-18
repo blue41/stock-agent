@@ -15,12 +15,14 @@ BASE = "http://127.0.0.1:8642"
 SCHED = glob.glob(os.path.expanduser("~/Documents/Documents*-*Mac/Claude/Scheduled"))[0]
 MEMDIR = glob.glob(os.path.expanduser(
     "~/Library/Application Support/Claude/local-agent-mode-sessions/*/*/spaces/*/memory"))[0]
+# 2026-10-18: the funds run as Claude Code scheduled tasks since 10/15 and the Cowork fund
+# entries were retired 10/16, so the model of record is the Claude Code registry.
 REG = glob.glob(os.path.expanduser(
-    "~/Library/Application Support/Claude/local-agent-mode-sessions/*/*/scheduled-tasks.json"))[0]
+    "~/Library/Application Support/Claude/claude-code-sessions/*/42265698-*/scheduled-tasks.json"))[0]
 
 FUNDS = {  # key: (task, portfolio, journal account, memory file, expected model)
     "ai":     ("ai-trading", "AI Fund", "AI Trader", "stock-agent-ai-fund.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
-    "steady": ("ai-trading-steady", "Steady AI Fund", "Steady AI Trader", "stock-agent-steady-fund.md", None),
+    "steady": ("ai-trading-steady", "Steady AI Fund", "Steady AI Trader", "stock-agent-steady-fund.md", "claude-sonnet-5-5"),   # paused in the Claude Code registry; out of scope (Ian 10/16)
     "cruise": ("ai-trading-cruise", "Cruise AI Fund", "Cruise AI Trader", "stock-agent-cruise-fund.md", "claude-sonnet-5-5"),   # Ian switched it himself 2026-10-02
     "bold":   ("ai-trading-bold", "Bold AI Fund", "Bold AI Trader", "stock-agent-bold-fund.md", "claude-opus-5-5"),   # Ian switched it himself 2026-09-22
     "rocket": ("ai-trading-rocket", "Rocket AI Fund", "Rocket AI Trader", "stock-agent-rocket-fund.md", "claude-fable-5-1"),
