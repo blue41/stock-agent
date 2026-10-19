@@ -53,7 +53,11 @@ def fetch_quotes(tickers: list[str]) -> dict[str, dict]:
             continue
         info: dict = {"last": None, "prev_close": None}
         try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{t}?interval=1d&range=2d"
+            # range=1d, not 2d: chartPreviousClose is the close BEFORE the
+            # range's first bar, so range=2d hands back two sessions back
+            # (Mon 2026-10-19: CBRS 142.17, the Thursday close, instead of
+            # Friday's 127.21) and every day move came out as a two-day move.
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{t}?interval=1d&range=1d"
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=10) as r:
                 data = json.load(r)

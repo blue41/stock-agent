@@ -121,6 +121,29 @@ def _finnhub_quote(ticker: str) -> Quote | None:
         return None
 
 
+def _close_before(closes, today: date) -> float | None:
+    """The last close in ``closes`` dated strictly before ``today``.
+
+    ``closes`` is a pandas Series of daily closes indexed by timestamp. Taking
+    ``iloc[-2]`` instead is an off-by-one-session bug whenever the frame has no
+    bar for today -- pre-market, or any time Yahoo has not published the
+    current session yet -- because then the *last* bar already is the previous
+    session and ``[-2]`` is two sessions back. (Monday 2026-10-19: the day
+    baseline came out as Thursday's close, so every fund reported a two-day
+    move.) Pure function of the series + the day so it is testable offline.
+    """
+    for ts, value in zip(closes.index[::-1], closes.values[::-1]):
+        day = ts.date() if hasattr(ts, "date") else ts
+        if day < today:
+            return _as_float(value)
+    return None
+
+
+def _et_date() -> date:
+    """Today's calendar date in market (US Eastern) terms."""
+    return datetime.now(MARKET_TZ).date()
+
+
 def get_quote(ticker: str) -> Quote:
     """Latest available price for a symbol.
 
@@ -141,32 +164,43 @@ def get_quote(ticker: str) -> Quote:
     name: str | None = None
     as_of: datetime | None = None
 
-    # fast_info is cheap and reliable for price; .info is richer but heavier.
+    # Daily history is the primary source: it is one request and, unlike
+    # fast_info, it carries the session dates the previous close has to be
+    # measured against. (fast_info's own regularMarketPreviousClose is a bare
+    # iloc[-2] over daily bars inside yfinance -- the same off-by-one.)
+    hist = None
+    hist_error: Exception | None = None
     try:
-        fi = t.fast_info
-        price = _as_float(fi.get("last_price"))
-        prev_close = _as_float(fi.get("previous_close"))
-        currency = fi.get("currency")
-    except Exception:
-        pass
+        hist = t.history(period="5d")
+    except Exception as exc:  # yfinance raises raw errors (e.g. rate limits)
+        hist_error = exc
+    closes = hist["Close"].dropna() if hist is not None and not hist.empty else None
+    if closes is not None and not closes.empty:
+        price = _as_float(closes.iloc[-1])
+        prev_close = _close_before(closes, _et_date())
+        as_of = closes.index[-1].to_pydatetime()
+
+    if price is None or prev_close is None:
+        # fast_info keys are camelCase ("lastPrice", not "last_price"):
+        # FastInfo.get() only matches keys(), so a snake_case name silently
+        # returns the default and this whole branch used to be dead code.
+        try:
+            fi = t.fast_info
+            price = price if price is not None else _as_float(fi.get("lastPrice"))
+            if prev_close is None:
+                prev_close = _as_float(
+                    fi.get("regularMarketPreviousClose") or fi.get("previousClose")
+                )
+            currency = currency or fi.get("currency")
+        except Exception:
+            pass
 
     if price is None:
-        # Fall back to the most recent close from history.
-        try:
-            hist = t.history(period="5d")
-        except Exception as exc:  # yfinance raises raw errors (e.g. rate limits)
+        if hist_error is not None:
             raise MarketDataError(
-                f"Market data unavailable for '{ticker}' ({exc.__class__.__name__})."
-            ) from exc
-        closes = hist["Close"].dropna() if not hist.empty else hist
-        if closes.empty:
-            raise MarketDataError(f"No market data found for '{ticker}'.")
-        price = _as_float(closes.iloc[-1])
-        if price is None:
-            raise MarketDataError(f"No usable price for '{ticker}'.")
-        if len(closes) >= 2:
-            prev_close = _as_float(closes.iloc[-2])
-        as_of = closes.index[-1].to_pydatetime()
+                f"Market data unavailable for '{ticker}' ({hist_error.__class__.__name__})."
+            ) from hist_error
+        raise MarketDataError(f"No market data found for '{ticker}'.")
 
     try:
         info = t.get_info()
