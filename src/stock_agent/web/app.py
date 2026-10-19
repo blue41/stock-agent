@@ -9,9 +9,12 @@ runs an AI trading round on a randomized cadence while the server is up.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import random
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1115,6 +1118,88 @@ def ai_trades(limit: int = 20, fund: str | None = None) -> list[dict]:
             }
             for t in trades
         ]
+
+
+# --------------------------------------------------------------------------- #
+# Decision scorecard (ops/decision_ledger.py, run out of process)
+# --------------------------------------------------------------------------- #
+# The ledger calls this server back over HTTP (/api/history, /api/ai/trades,
+# /api/journal), so it must never run on the event loop: the handler is a plain
+# ``def`` (FastAPI runs it in the threadpool) and the ledger is a subprocess on
+# the venv python, not an import of ops/round_context into this process. One
+# run takes ~2 s and ~15 history calls, so results are cached per fund for 30
+# minutes; ``?refresh=1`` bypasses the cache. The ``text`` lines are exactly
+# the block the funds' Friday retro reads.
+_SCORECARD_FUNDS: dict[str, tuple[str, str]] = {  # key -> (portfolio, account); mirrors ops/round_context.FUNDS
+    "ai": ("AI Fund", "AI Trader"),
+    "steady": ("Steady AI Fund", "Steady AI Trader"),
+    "cruise": ("Cruise AI Fund", "Cruise AI Trader"),
+    "bold": ("Bold AI Fund", "Bold AI Trader"),
+    "rocket": ("Rocket AI Fund", "Rocket AI Trader"),
+}
+_SCORECARD_TTL = 30 * 60.0
+_scorecard_cache: dict[str, tuple[float, dict]] = {}
+_scorecard_lock = Lock()
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_LEDGER = _REPO_ROOT / "ops" / "decision_ledger.py"
+
+
+def _scorecard_key(selector: str | None) -> str | None:
+    """Fund key for ``fund=`` given as the key, the portfolio name or the account name."""
+    sel = (selector or "").strip().lower()
+    for key, (portfolio, account) in _SCORECARD_FUNDS.items():
+        if sel in (key, portfolio.lower(), account.lower()):
+            return key
+    return None
+
+
+def _run_ledger(key: str) -> dict:
+    """``ops/decision_ledger.py <key> --json`` on the venv python; raises on any failure."""
+    py = _REPO_ROOT / ".venv" / "bin" / "python"
+    cmd = [str(py) if py.exists() else sys.executable, str(_LEDGER), key, "--json"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=str(_REPO_ROOT))
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+        raise RuntimeError(f"decision_ledger exited {r.returncode}: " + " | ".join(tail))
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError("decision_ledger printed nothing")
+    return json.loads(lines[-1])
+
+
+@app.get("/api/ai/scorecard")
+def ai_scorecard(fund: str, refresh: int = 0) -> dict:
+    """One fund's Decision Scorecard: the retro's text block plus a compact summary.
+
+    ``fund`` is the key (``bold``), the portfolio name or the account name.
+    Open, like the other AI observability reads. 404 unknown fund; 503 when
+    the ledger fails (its last lines are in ``detail``).
+    """
+    key = _scorecard_key(fund)
+    if key is None:
+        raise HTTPException(404, f"Unknown fund '{fund}'.")
+    now = time.monotonic()
+    if not refresh:
+        with _scorecard_lock:
+            hit = _scorecard_cache.get(key)
+        if hit and now - hit[0] < _SCORECARD_TTL:
+            return hit[1]
+    try:
+        b = _run_ledger(key)
+    except Exception as exc:  # subprocess error, timeout, bad JSON
+        raise HTTPException(503, f"Decision ledger failed: {exc}")
+    payload = {
+        "fund": key,
+        "portfolio": b.get("portfolio") or _SCORECARD_FUNDS[key][0],
+        "asof": b.get("asof"),
+        "since": b.get("since"),
+        "generated_at": b.get("generated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "text": list(b.get("text") or []),
+        "summary": b.get("summary") or {},
+    }
+    with _scorecard_lock:
+        _scorecard_cache[key] = (now, payload)
+    return payload
 
 
 # --------------------------------------------------------------------------- #

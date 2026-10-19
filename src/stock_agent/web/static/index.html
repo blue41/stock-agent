@@ -235,6 +235,15 @@
   .orders .orow button { border: 0; background: none; color: var(--ink-4); cursor: pointer; padding: 0 4px; font-size: 12px; }
   .orders .orow button:hover { color: var(--down); }
 
+  /* ------------------------------ decision scorecard ------------------------------ */
+  .scorecard { padding: 16px 20px 18px; }
+  .scorecard .schead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .scorecard .schead .eyebrow { text-transform: none; letter-spacing: 0.02em; font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); }
+  .scorecard .sclink { font-size: 11.5px; white-space: nowrap; }
+  .scorecard .sclink.busy { color: var(--ink-4); pointer-events: none; }
+  .scblock { font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--ink); white-space: pre; overflow-x: auto; margin-top: 12px; padding-bottom: 4px; }
+  .scblock:empty { display: none; }
+
   /* ------------------------------ tables ------------------------------ */
   .sa-table { display: grid; grid-template-columns: 232px 62px 108px 108px 128px 104px minmax(0, 1fr); align-items: center; }
   .thead {
@@ -656,6 +665,22 @@
         <div class="strip" id="expoStrip"></div>
         <div class="legend" id="expoLegend"></div>
         <div class="foot" id="expoFoot"></div>
+      </div>
+    </section>
+
+    <!-- ============================ decision scorecard ============================ -->
+    <section id="scorecard" class="rule" style="padding:48px 0 0;margin-top:48px">
+      <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+        <h2>Decision scorecard</h2>
+        <span class="h2sub">what this fund&rsquo;s decisions did afterwards vs SPY &middot; &lsquo;beat&rsquo; = the lot beat SPY over the window &middot; pts = average excess over SPY</span>
+      </div>
+      <div class="card scorecard" style="margin-top:22px">
+        <div class="schead">
+          <span class="eyebrow" id="scMeta">&mdash;</span>
+          <a href="#scorecard" id="scRefresh" class="sclink" title="Re-run the ledger now (bypasses the 30-minute server cache)">refresh &#8635;</a>
+        </div>
+        <pre id="scBlock" class="scblock"></pre>
+        <div class="empty" id="scEmpty">Loading&hellip;</div>
       </div>
     </section>
 
@@ -1965,6 +1990,53 @@ $("analysisClose").addEventListener("click", () => { $("analysisPanel").hidden =
 /* ---------------- AI trader ---------------- */
 let aiPanelEnabled = false;
 
+/* ---------------- decision scorecard (ops/decision_ledger.py via /api/ai/scorecard) ---- */
+// Loaded lazily after the main panels: the first call per fund runs the ledger
+// out of process (~2 s; the server caches it 30 min), so it never gates the page.
+// The block is shown verbatim - the same lines the funds' Friday retro reads.
+let scInflight = null;
+async function loadScorecard(refresh = false) {
+  const fund = activeAIFund();
+  const block = $("scBlock"), meta = $("scMeta"), empty = $("scEmpty"), link = $("scRefresh");
+  if (!fund) { block.textContent = ""; empty.textContent = "No AI fund selected."; empty.hidden = false; return; }
+  const url = "/api/ai/scorecard?fund=" + encodeURIComponent(fund) + (refresh ? "&refresh=1" : "");
+  if (scInflight === url) return;
+  scInflight = url;
+  link.classList.add("busy");
+  meta.textContent = (refresh ? "re-running the ledger for " : "loading ") + fund + "…";
+  try {
+    const r = await fetch(url);
+    if (activeAIFund() !== fund) return;                 // the fund changed while loading
+    if (!r.ok) {
+      const b = await r.json().catch(() => ({}));
+      const why = typeof b.detail === "string" ? b.detail : r.statusText;
+      block.textContent = "";
+      empty.textContent = (r.status === 503 ? "Ledger unavailable — " : "Scorecard unavailable — ") + why;
+      empty.hidden = false;
+      meta.textContent = fund;
+      return;
+    }
+    const sc = await r.json();
+    const lines = Array.isArray(sc.text) ? sc.text : [];
+    block.textContent = lines.join("\n");
+    empty.textContent = "No scorecard yet.";
+    empty.hidden = lines.length > 0;
+    const gen = sc.generated_at
+      ? fmtDateTime(sc.generated_at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+    meta.textContent = `${sc.portfolio || fund} · as of ${sc.asof || "—"} · trades since ${sc.since || "—"}`
+      + (gen ? ` · ledger run ${gen}` : "");
+  } catch (e) {
+    block.textContent = "";
+    empty.textContent = "Scorecard unavailable — " + e.message;
+    empty.hidden = false;
+    meta.textContent = fund;
+  } finally {
+    scInflight = null;
+    link.classList.remove("busy");
+  }
+}
+$("scRefresh").addEventListener("click", e => { e.preventDefault(); loadScorecard(true); });
+
 async function refreshAIStatus() {
   try {
     const s = await api("/api/ai/status");
@@ -2094,6 +2166,7 @@ $("accountSel").addEventListener("change", async e => {
   state.account = e.target.value;
   updateDefaultStar();
   await loadPortfolios(); refreshDetail(); refreshJournal(); loadPerf(); refreshOrders(); refreshMarket(); refreshAITrades();
+  loadScorecard();                      // lazy: never blocks the selector switch
 });
 $("setDefaultAccount").addEventListener("click", async () => {
   if (!state.account) return;
@@ -2163,6 +2236,8 @@ window.addEventListener("resize", () => { drawPxChart(); drawEqChart(); });
   wsConnect();                          // push-based live prices (tier 2/3)
   await refreshAIStatus();              // resolves the AI-panel flag first
   await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshJournal(), loadPerf(), refreshMarket(), refreshOrders()]);
+  loadScorecard();                      // lazy, after the main panels (runs the ledger on a cold cache)
+  setInterval(loadScorecard, 30 * 60_000); // picks up a fresh ledger once the server cache expires
   setInterval(refreshDetail, 3_000);    // fallback polling — position P/L
   setInterval(loadChart, 60_000);       // full chart refresh (bars)
   setInterval(refreshAITrades, 60_000); // scheduled AI trades appear without reload
