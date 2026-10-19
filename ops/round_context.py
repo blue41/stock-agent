@@ -131,8 +131,8 @@ def main():
     ap.add_argument("--profit-protect", default="off",
                     help="PROFIT_PROTECT knob: off, or the ISO date it was switched on (peak window starts there); "
                          "prints the PROFIT PROTECTION block on brief and wrap rounds")
-    ap.add_argument("--group-flag", type=float, default=0.0,
-                    help="GROUP_FLAG_PCT: flag a GROUP (from the memory file's GROUPS block) at or above this pct of fund; 0 = off")
+    ap.add_argument("--group-flag", default="off",
+                    help="GROUP_FLAG_PCT: flag a GROUP (lines 'GROUP name: T1 T2' in the memory file) at or above this pct of fund; off = disabled")
     ap.add_argument("--scorecard", action="store_true",
                     help="print the DECISION SCORECARD (default: on Friday DAILY RETRO rounds only)")
     ap.add_argument("--ignore-gate", action="store_true",
@@ -298,7 +298,11 @@ def main():
     # CONCENTRATION_FLAG_PCT sees single names only; the moves that hurt most were themes
     # (Rocket's AI-infra basket, Bold's semis). The fund declares its groups in the memory file
     # as lines "GROUP <name>: T1 T2 T3" and this sums them from the live book.
-    if a.group_flag > 0:
+    try:
+        _gf = float(a.group_flag)
+    except (TypeError, ValueError):
+        _gf = 0.0
+    if _gf > 0:
         try:
             groups = []
             if mem_path and os.path.exists(mem_path):
@@ -312,7 +316,7 @@ def main():
                 mv = sum(x["market_value"] for x in pos if x["ticker"] in members)
                 pct = 100.0 * mv / tv if tv else 0
                 held = [x["ticker"] for x in pos if x["ticker"] in members]
-                flag = " - at/above GROUP_FLAG_PCT %.0f: written justification required for any add in the group this round" % a.group_flag if pct >= a.group_flag else ""
+                flag = " - at/above GROUP_FLAG_PCT %.0f: written justification required for any add in the group this round" % _gf if pct >= _gf else ""
                 w("GROUP %s: %.1f%% of fund (%s)%s" % (name, pct, " ".join(held) or "none held", flag))
         except Exception as e:
             w("GROUPS: unavailable (%s)" % str(e)[:60])
