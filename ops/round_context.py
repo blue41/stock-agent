@@ -128,6 +128,8 @@ def main():
     ap.add_argument("--dedupe-min", type=int, default=15)
     ap.add_argument("--as-of", help="testing only: pretend it is this ET moment, "
                     "format \"YYYY-MM-DD HH:MM Day\" (e.g. \"2026-11-27 14:00 Fri\")")
+    ap.add_argument("--scorecard", action="store_true",
+                    help="print the DECISION SCORECARD (default: on Friday DAILY RETRO rounds only)")
     ap.add_argument("--ignore-gate", action="store_true",
                     help="testing only: report the closed-market verdict but keep going")
     a = ap.parse_args()
@@ -297,6 +299,26 @@ def main():
                 w(line)
         except Exception as e:
             w("ARK TRADES: unavailable (%s) - say so in the brief, do not search for them" % str(e)[:80])
+        # ---- EVENTS: held-name earnings dates + macro prints (2026-10-18) ---------
+        # Replaces the per-fund Alpha Vantage EARNINGS_CALENDAR call and the recurring
+        # "macro figures not captured" gap. yfinance lives in the platform venv, so the
+        # helper runs under that interpreter; the daily cache is shared by all funds.
+        w("")
+        try:
+            _here = os.path.dirname(os.path.abspath(__file__))
+            _py = os.path.join(os.path.dirname(_here), ".venv", "bin", "python")
+            if not os.path.exists(_py):
+                _py = sys.executable
+            _held = ",".join(x["ticker"] for x in pos)
+            _r = subprocess.run([_py, os.path.join(_here, "event_calendar.py"), "--held", _held, "--days", "14"],
+                                capture_output=True, text=True, timeout=60)
+            _txt = (_r.stdout or "").strip()
+            if _r.returncode != 0 or not _txt.startswith("EVENTS"):
+                raise RuntimeError((_r.stderr or _txt or "no output").strip().splitlines()[-1][:80])
+            for line in _txt.splitlines():
+                w(line)
+        except Exception as e:
+            w("EVENTS: unavailable (%s) - verify a print date from the company only for a name within 3 sessions of a plausible print" % str(e)[:80])
 
     # ---- journal digest ----------------------------------------------------
     w("")
@@ -319,6 +341,18 @@ def main():
             break
     trades_today = [e for e in todays if (e.get("kind") or "") == "trade"]
     w("TRADE TICKETS TODAY: " + ("; ".join((e.get("title") or "") for e in trades_today) if trades_today else "none"))
+
+    # ---- DECISION SCORECARD (Friday retros, or --scorecard; 2026-10-18) ---------
+    # What this fund's decisions did afterwards, vs SPY, so the week's lessons are written
+    # against numbers rather than the last bad day. ~2 s; one screen.
+    if a.scorecard or (rtype == "DAILY RETRO" and dow == "Fri"):
+        w("")
+        try:
+            import decision_ledger
+            for line in decision_ledger.render(decision_ledger.build(a.fund)):
+                w(line)
+        except Exception as e:
+            w("DECISION SCORECARD: unavailable (%s) - write the retro from the journal as usual" % str(e)[:80])
 
     print("\n".join(out))
 

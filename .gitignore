@@ -56,3 +56,4 @@ ops/evals/
 ops/notify_results.jsonl
 ops/.notify_mail.lock
 ops/_anomaly_last_export.json
+ops/.event_calendar_cache.json

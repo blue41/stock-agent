@@ -182,6 +182,37 @@ rc, out = run(["round_context.py", "rocket", "--conc", "35", "--dd", "25", "--dd
 check("round_context --dd-anchor stricter prints columns and names the stricter line",
       rc == 0 and "DRAWDOWN_ANCHOR stricter" in out and "first@" in out, "%d bytes" % len(out))
 
+# 2026-10-18: decision inputs - event calendar (macro table offline) and decision ledger (pure math).
+rc, out = run(["event_calendar.py", "--today", "2026-10-26", "--days", "14"])
+check("event_calendar lists the Oct 28 FOMC in a window with no held names",
+      rc == 0 and out.startswith("EVENTS") and "FOMC decision" in out and "Nov 06" in out, out.split("\n")[0][:60])
+rc, out = run(["event_calendar.py", "--today", "2027-01-20", "--days", "30"])
+check("event_calendar warns when its macro table runs out", rc == 0 and "MACRO TABLE ENDS" in out)
+import decision_ledger as _dl
+_spy = {"2026-01-0%d" % d: 100.0 + d for d in range(1, 10)}          # 9 sessions, SPY +1/day
+_px = {"2026-01-0%d" % d: 50.0 + 2 * d for d in range(1, 10)}       # name +2/day
+_f = _dl.forward_returns(_px, _spy, "2026-01-02", 54.0)
+check("ledger forward returns: +5 sessions from a Jan 2 fill",
+      5 in _f and abs(_f[5][0] - 100.0 * (64.0 / 54.0 - 1)) < 1e-9 and abs(_f[5][1] - 100.0 * (107.0 / 102.0 - 1)) < 1e-9, str(_f.get(5)))
+check("ledger forward returns: +10 not yet elapsed, now present", 10 not in _f and "now" in _f and 20 not in _f)
+_tr = [{"ticker": "X", "side": "BUY", "quantity": 1, "price": 10, "executed_at": "2026-01-02T15:00:00"},
+       {"ticker": "X", "side": "BUY", "quantity": 1, "price": 8, "executed_at": "2026-01-03T15:00:00"},
+       {"ticker": "X", "side": "BUY", "quantity": 1, "price": 12, "executed_at": "2026-01-04T15:00:00"},
+       {"ticker": "X", "side": "SELL", "quantity": 3, "price": 11, "executed_at": "2026-01-05T15:00:00"},
+       {"ticker": "X", "side": "BUY", "quantity": 1, "price": 9, "executed_at": "2026-01-06T15:00:00"}]
+check("ledger tags lots new / add-below / add-above / sell / new again after a flat",
+      [t["kind"] for t in _dl.lots(_tr)] == ["new", "add_below", "add_above", "sell", "new"])
+_ents = [{"title": "Pre-Market Brief - Oct 19 2026", "body": "GAME PLAN - CANDIDATE: ASML PASSED - 12 pct above value", "at": "2026-10-19T13:05:00"},
+         {"title": "Reassessment - CBRS 135.30 printed, HOLD - 2026-10-16", "body": "x", "at": "2026-10-16T14:37:00"},
+         {"title": "Trading Round - SNDK Reassessment After Tepper Exit", "body": "TRACKED INVESTOR SELL. Conclusion: HOLD.", "at": "2026-08-31T14:25:00"}]
+_re, _ra, _ca = _dl.parse_journal(_ents, {"CBRS", "SNDK", "ASML"})
+check("ledger parses candidate lines and reassess verdicts (body SELL is not a verdict)",
+      _ca == [{"ticker": "ASML", "day": "2026-10-19", "status": "PASSED"}] and [r["verdict"] for r in _re] == ["HOLD", "HOLD"], str(_re))
+rc, out = run(["round_context.py", "cruise", "--conc", "15", "--dd", "12", "--scorecard", "--ignore-gate"])
+check("round_context --scorecard prints the DECISION SCORECARD", rc == 0 and "DECISION SCORECARD - Cruise AI Fund" in out, "%d bytes" % len(out))
+rc, out = run(["round_context.py", "cruise", "--conc", "15", "--dd", "12", "--as-of", "2026-11-30 09:05 Mon", "--ignore-gate"], timeout=150)
+check("round_context prints EVENTS on a brief round", rc == 0 and "EVENTS (next 14 days" in out, "%d bytes" % len(out))
+
 # 2026-10-16: memwrite length caps (pure helpers, no file touched)
 import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("memwrite", os.path.join(OPS, "memwrite.py"))
