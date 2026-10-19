@@ -10,7 +10,7 @@ Designed to be called once per round over osascript:
 Everything it prints is meant to be read directly into the round's reasoning;
 it deliberately does NOT dump raw API JSON.
 """
-import argparse, datetime, json, os, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, datetime, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 BASE = "http://127.0.0.1:8642"
@@ -128,6 +128,11 @@ def main():
     ap.add_argument("--dedupe-min", type=int, default=15)
     ap.add_argument("--as-of", help="testing only: pretend it is this ET moment, "
                     "format \"YYYY-MM-DD HH:MM Day\" (e.g. \"2026-11-27 14:00 Fri\")")
+    ap.add_argument("--profit-protect", default="off",
+                    help="PROFIT_PROTECT knob: off, or the ISO date it was switched on (peak window starts there); "
+                         "prints the PROFIT PROTECTION block on brief and wrap rounds")
+    ap.add_argument("--group-flag", type=float, default=0.0,
+                    help="GROUP_FLAG_PCT: flag a GROUP (from the memory file's GROUPS block) at or above this pct of fund; 0 = off")
     ap.add_argument("--scorecard", action="store_true",
                     help="print the DECISION SCORECARD (default: on Friday DAILY RETRO rounds only)")
     ap.add_argument("--ignore-gate", action="store_true",
@@ -154,9 +159,11 @@ def main():
     # Resolved here so no round ever has to search for it. Rounds were burning
     # 3-5 extra shell turns on Glob/find sweeps of the mounted folders, which do
     # not contain the file at all - it lives in the Cowork space memory dir.
+    mem_path = None
     try:
         import memfile
         _mf, _warn = memfile.resolve(a.fund, verbose=False)
+        mem_path = _mf
         w("MEMORY FILE (already resolved - use this exact path, do NOT search for it):")
         w("  " + _mf)
         for _wn in _warn:
@@ -287,7 +294,38 @@ def main():
             flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
                          % (x["ticker"], dd_pct, dd_from, a.dd))
     w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
+    # ---- GROUP exposure (GROUP_FLAG_PCT; dormant unless --group-flag > 0; 2026-10-18) -----
+    # CONCENTRATION_FLAG_PCT sees single names only; the moves that hurt most were themes
+    # (Rocket's AI-infra basket, Bold's semis). The fund declares its groups in the memory file
+    # as lines "GROUP <name>: T1 T2 T3" and this sums them from the live book.
+    if a.group_flag > 0:
+        try:
+            groups = []
+            if mem_path and os.path.exists(mem_path):
+                for ln in open(mem_path, encoding="utf-8", errors="ignore"):
+                    m = re.match(r"^\s*-?\s*GROUP\s+([A-Za-z0-9_/-]+)\s*:\s*([A-Z][A-Z0-9. ,]+)$", ln.strip())
+                    if m:
+                        groups.append((m.group(1), [t.strip(" ,") for t in m.group(2).split() if t.strip(" ,")]))
+            if not groups:
+                w("GROUPS: none declared - add lines 'GROUP <name>: T1 T2 ...' to the memory file (one per theme) so this flag can sum them")
+            for name, members in groups:
+                mv = sum(x["market_value"] for x in pos if x["ticker"] in members)
+                pct = 100.0 * mv / tv if tv else 0
+                held = [x["ticker"] for x in pos if x["ticker"] in members]
+                flag = " - at/above GROUP_FLAG_PCT %.0f: written justification required for any add in the group this round" % a.group_flag if pct >= a.group_flag else ""
+                w("GROUP %s: %.1f%% of fund (%s)%s" % (name, pct, " ".join(held) or "none held", flag))
+        except Exception as e:
+            w("GROUPS: unavailable (%s)" % str(e)[:60])
 
+    # ---- PROFIT PROTECTION (brief + wrap; dormant unless --profit-protect is a date; 2026-10-18)
+    if a.profit_protect and a.profit_protect.lower() != "off" and rtype in ("PRE-MARKET BRIEF", "POST-CLOSE WRAP"):
+        w("")
+        try:
+            import profit_protect
+            for line in profit_protect.lines(a.fund, positions=pos, since=a.profit_protect):
+                w(line)
+        except Exception as e:
+            w("PROFIT PROTECTION: unavailable (%s) - carry the protection lines from the registry this round" % str(e)[:80])
     # ---- ARK disclosures (pre-market brief only; 2026-10-16) -------------
     # ARK publishes its own trades daily; the briefs used to hunt for them through
     # paywalled trackers. One call here, held names flagged, so STEP 2.5 never searches.
