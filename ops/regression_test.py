@@ -213,6 +213,23 @@ check("round_context --scorecard prints the DECISION SCORECARD", rc == 0 and "DE
 rc, out = run(["round_context.py", "cruise", "--conc", "15", "--dd", "12", "--as-of", "2026-11-30 09:05 Mon", "--ignore-gate"], timeout=150)
 check("round_context prints EVENTS on a brief round", rc == 0 and "EVENTS (next 14 days" in out, "%d bytes" % len(out))
 
+# 2026-10-18: profit protection math (dormant until PROFIT_PROTECT is on in a prompt).
+import profit_protect as _pp
+_cl = {"2026-09-01": 100.0, "2026-09-02": 110.0, "2026-09-03": 125.0, "2026-09-04": 118.0, "2026-09-05": 112.0}
+_ev = _pp.evaluate(100.0, _cl, "2026-09-01")
+check("profit protection arms at +20% peak and fires at half the gain given back",
+      _ev["armed"] and abs(_ev["line"] - 112.5) < 1e-9 and _ev["fired"], str(_ev))
+_ev2 = _pp.evaluate(100.0, _cl, "2026-09-01", since="2026-09-04")
+check("profit protection ignores peaks before its activation date", not _ev2["armed"], str(_ev2))
+_ev3 = _pp.evaluate(100.0, {"2026-09-01": 100.0, "2026-09-02": 115.0, "2026-09-03": 109.0}, "2026-09-01")
+check("profit protection stays unarmed under +20%", not _ev3["armed"] and _ev3["line"] is None)
+rc, out = run(["round_context.py", "bold", "--conc", "25", "--dd", "20", "--profit-protect", "2026-10-19", "--group-flag", "38",
+               "--as-of", "2026-11-30 09:05 Mon", "--ignore-gate"], timeout=150)
+check("round_context prints PROFIT PROTECTION and GROUP lines when asked",
+      rc == 0 and "PROFIT PROTECTION (on since 2026-10-19" in out and "GROUP" in out, "%d bytes" % len(out))
+rc, out = run(["round_context.py", "bold", "--conc", "25", "--dd", "20", "--ignore-gate"])
+check("round_context stays silent on both when the knobs are off", rc == 0 and "PROFIT PROTECTION" not in out and "GROUP" not in out)
+
 # 2026-10-16: memwrite length caps (pure helpers, no file touched)
 import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("memwrite", os.path.join(OPS, "memwrite.py"))
