@@ -14,7 +14,7 @@ now), from the trade tape and the journal:
               forward return (the counterfactual), ARMED names filled or not
 
     python3 ops/decision_ledger.py bold            # text block (what the Friday retro reads)
-    python3 ops/decision_ledger.py bold --json     # machine form
+    python3 ops/decision_ledger.py bold --json     # machine form (+ "text": the block, "summary": compact)
     python3 ops/decision_ledger.py --all
 
 Pure math lives in forward_returns() / summarize() so the regression suite can test it
@@ -275,6 +275,41 @@ def _ret(s, h):
     return ("%s %+.1f%% (SPY-rel %+.1f)" % (("+%d" % h) if h != "now" else "now", x["avg_ret"], x["avg_excess"])) if x else "n/a"
 
 
+def compact_summary(b):
+    """Per-category n / beat / avg excess at +5/+10/+20/now, JSON-shaped (the dashboard and the
+    Five-Fund Board read this; the text block above stays the retro's view)."""
+    cats = [("new", [t for t in b["trades"] if t["kind"] == "new"]),
+            ("add_below", [t for t in b["trades"] if t["kind"] == "add_below"]),
+            ("add_above", [t for t in b["trades"] if t["kind"] == "add_above"]),
+            ("sell", [t for t in b["trades"] if t["kind"] == "sell"]),
+            ("reaffirm", b["reaffirm"]),
+            ("candidates_passed", [c for c in b["candidates"] if c["status"] == "PASSED"]),
+            ("candidates_armed", [c for c in b["candidates"] if c["status"] == "ARMED"])]
+    for verdict in ("HOLD", "SELL", "ADD", "TRIM", "UNCLEAR"):
+        cats.append(("reassess_" + verdict.lower(), [r for r in b["reassess"] if r["verdict"] == verdict]))
+    out = {}
+    for name, rows in cats:
+        if not rows:
+            continue
+        s = summarize(rows)
+        out[name] = {"n": len(rows)}
+        for h in list(HORIZONS) + ["now"]:
+            if h in s:
+                out[name][str(h)] = {"n": s[h]["n"], "beat": s[h]["beat"],
+                                     "avg_excess": round(s[h]["avg_excess"], 2),
+                                     "avg_ret": round(s[h]["avg_ret"], 2)}
+    return out
+
+
+def to_json(b):
+    """build() plus the rendered block and the compact summary - what --json prints."""
+    d = dict(b)
+    d["text"] = render(b)
+    d["summary"] = compact_summary(b)
+    d["generated_at"] = datetime.datetime.now(_ET or datetime.timezone.utc).isoformat(timespec="seconds")
+    return d
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("fund", nargs="?", choices=sorted(FUNDS))
@@ -287,7 +322,7 @@ def main():
     for k in keys:
         b = build(k)
         if a.json:
-            print(json.dumps(b, default=str))
+            print(json.dumps(to_json(b), default=str))
         else:
             print("\n".join(render(b)))
             if len(keys) > 1:
