@@ -68,6 +68,10 @@ CHECKS = [
     ("  ...ai/bold/rocket on",        lambda t, k: "- NAMED_CANDIDATE: on" in t, ["ai", "bold", "rocket"]),
     ("  ...steady/cruise off",        lambda t, k: "- NAMED_CANDIDATE: off" in t, ["steady", "cruise"]),
     ("  ...candidate line in brief",  lambda t, k: "CANDIDATE LINE (when NAMED_CANDIDATE is on" in t, None),
+    ("  ...candidate line has a shape",lambda t, k: "CANDIDATE: TICKER ARMED - ... or CANDIDATE: TICKER PASSED - ..." in t, None),
+    # 2026-10-18: decision inputs - EVENTS block in the brief, DECISION SCORECARD in Friday retros.
+    ("EVENTS_BLOCK knob",             lambda t, k: "- EVENTS_BLOCK: on" in t, None),
+    ("retro reads the scorecard",     lambda t, k: "DECISION SCORECARD (Friday retros" in t, None),
     ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
     ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
     ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),
