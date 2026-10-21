@@ -230,6 +230,18 @@ check("round_context prints PROFIT PROTECTION and GROUP lines when asked",
 rc, out = run(["round_context.py", "bold", "--conc", "25", "--dd", "20", "--ignore-gate"])
 check("round_context stays silent on both when the knobs are off", rc == 0 and "PROFIT PROTECTION" not in out and "GROUP" not in out)
 
+# 2026-10-21: day P/L includes same-day fills (Ian). Naive sum + buys q*(pc-fill) + sells q*(fill-pc).
+_adj, _parts = RC.day_pl_adjustment(
+    [{"ticker": "JBL", "side": "BUY", "quantity": 6, "price": 272.32},
+     {"ticker": "CBRS", "side": "SELL", "quantity": 12, "price": 135.61},
+     {"ticker": "ZZZ", "side": "BUY", "quantity": 1, "price": 10}],
+    {"JBL": 282.0, "CBRS": 142.17})
+check("day P/L fill adjustment: buy below prior close adds, sell below prior close subtracts, unknown skipped",
+      abs(_adj - (6 * (282.0 - 272.32) + 12 * (135.61 - 142.17))) < 1e-9 and len(_parts) == 3 and "not applied" in _parts[2], "%.2f" % _adj)
+check("et_day converts a UTC trade stamp to the ET calendar day", RC.et_day("2026-10-20T02:30:00") == "2026-10-19")
+rc, out = run(["round_context.py", "cruise", "--conc", "15", "--dd", "12", "--as-of", "2026-10-20 15:00 Tue", "--ignore-gate"])
+check("round_context folds the Oct 20 JBL fill into day P/L when asked for that day", rc == 0 and "DAY P/L includes todays fills" in out and "JBL BUY 6 @ 272.32" in out)
+
 # 2026-10-16: memwrite length caps (pure helpers, no file touched)
 import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("memwrite", os.path.join(OPS, "memwrite.py"))

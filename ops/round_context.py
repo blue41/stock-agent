@@ -58,6 +58,36 @@ EARLY_CLOSE = {
 }
 
 
+def et_day(iso):
+    """ET calendar day of a UTC ISO timestamp (trade/journal rows)."""
+    try:
+        from zoneinfo import ZoneInfo
+        dt = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    except Exception:
+        return str(iso)[:10]
+
+
+def day_pl_adjustment(trades_today, prev_close_by_ticker):
+    """Pure. The naive day P/L, sum((price - prev_close) * qty_now), treats shares bought today
+    as if they were held at the prior close and ignores shares sold today. True day move =
+    naive + sum over buys of q * (prev_close - fill) + sum over sells of q * (fill - prev_close)
+    (fees are zero on this platform). Returns (adjustment, [one line per fill])."""
+    adj, parts = 0.0, []
+    for t in trades_today:
+        pc = prev_close_by_ticker.get(t["ticker"])
+        if not pc:
+            parts.append("%s: no prior close - fill not applied" % t["ticker"])
+            continue
+        q, f = float(t["quantity"]), float(t["price"])
+        d = q * (pc - f) if str(t["side"]).upper() == "BUY" else q * (f - pc)
+        adj += d
+        parts.append("%s %s %g @ %.2f vs prev close %.2f -> %+.2f" % (t["ticker"], str(t["side"]).upper(), q, f, pc, d))
+    return adj, parts
+
+
 def get(path, token=None, timeout=12):
     req = urllib.request.Request(BASE + path)
     if token:
@@ -237,12 +267,35 @@ def main():
     tv, cash = p["total_value"], p["cash"]
     pos = sorted(p.get("positions") or [], key=lambda x: -x["market_value"])
     day_pl = sum((x["price"] - (x.get("previous_close") or x["price"])) * x["quantity"] for x in pos)
+    # ---- same-day fills (2026-10-21, Ian) -----------------------------------------
+    # Shares bought today were not held at the prior close and shares sold today are gone
+    # from the book, so the naive sum above was off by the prior-close-to-fill move on every
+    # trade day (the drift the funds kept noting). Fold today's fills in.
+    fills_note = ""
+    try:
+        _trades = get("/api/ai/trades?" + urllib.parse.urlencode({"fund": portfolio, "limit": 100}))
+        _today = [t for t in _trades if et_day(t.get("executed_at", "")) == date_s]
+        if _today:
+            _pc = {x["ticker"]: (x.get("previous_close") or None) for x in pos}
+            for t in _today:
+                if not _pc.get(t["ticker"]):
+                    try:
+                        _pc[t["ticker"]] = get("/api/quote/" + urllib.parse.quote(t["ticker"])).get("previous_close")
+                    except Exception:
+                        pass
+            _adj, _parts = day_pl_adjustment(_today, _pc)
+            day_pl += _adj
+            fills_note = "DAY P/L includes todays fills (prior-close arithmetic, %+.2f): " % _adj + "; ".join(_parts)
+    except Exception as e:
+        fills_note = "DAY P/L: todays fills could not be applied (%s) - use prior-close arithmetic in the entry" % str(e)[:60]
     prev_tv = tv - day_pl
     w("")
     w("FUND %s: total %s | cash %s (%.1f%%) | total P/L %s (%.2f%%) | day P/L %s (%.2f%%)"
       % (portfolio, money(tv), money(cash), 100.0 * cash / tv if tv else 0,
          money(p["total_pl"]), p["total_pl_pct"], money(day_pl),
          100.0 * day_pl / prev_tv if prev_tv else 0))
+    if fills_note:
+        w(fills_note)
     try:
         spy = get("/api/quote/SPY")
         pc = spy.get("previous_close") or 0
