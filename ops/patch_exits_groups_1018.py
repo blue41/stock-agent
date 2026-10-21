@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Decision-performance items 2 and 4 - PENDING IAN'S WORD. DRY RUN unless --apply; --restore undoes.
 
-2. PROFIT_PROTECT (Bold and Rocket: on since 2026-10-19; others off). The mechanical exit
+2. PROFIT_PROTECT (Bold and Rocket: on since 2026-10-21; others off). The mechanical exit
    counterpart to the add levels: once a held name's peak CLOSE since activation is +20% over
    average cost, a give-back line sits at cost + half the peak gain; a close at or below it sells a
    third at the next trading round, journaled, trade note "profit protection fired". Re-arms from a
@@ -23,7 +23,7 @@ STAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 TAG = "exitsgroups"
 PROMPTS = sorted(glob.glob(os.path.join(SCHED, "ai-trading*", "SKILL.md")))
 
-VALUES = {"bold": ("2026-10-19", "38"), "rocket": ("2026-10-19", "35")}
+VALUES = {"bold": ("2026-10-21", "38"), "rocket": ("2026-10-21", "35")}
 KNOBS = ("- PROFIT_PROTECT: {PP}   (off | YYYY-MM-DD = on since that date. Mechanical exit discipline computed by round_context from the tape: "
          "a held name is ARMED once its highest CLOSE since that date is +20 pct or more over average cost; its give-back LINE is cost + half the peak gain and only ratchets up; "
          "a CLOSE at or below the line FIRES - see PROFIT PROTECTION RULE. Set Oct 18 2026 for Bold and Rocket after four Bold winners round-tripped with no rule able to act.)\n"
@@ -45,7 +45,7 @@ RULES = ("- PROFIT PROTECTION RULE (when PROFIT_PROTECT is a date; Ian, Oct 18 2
 PAR_OLD = '    ("retro reads the scorecard",     lambda t, k: "DECISION SCORECARD (Friday retros" in t, None),\n'
 PAR_NEW = PAR_OLD + '''    # 2026-10-18: exits and groups - Bold and Rocket on, others off.
     ("PROFIT_PROTECT knob",           lambda t, k: "- PROFIT_PROTECT: " in t, None),
-    ("  ...bold/rocket on since",     lambda t, k: "- PROFIT_PROTECT: 2026-10-19" in t, ["bold", "rocket"]),
+    ("  ...bold/rocket on since",     lambda t, k: "- PROFIT_PROTECT: 2026-10-21" in t, ["bold", "rocket"]),
     ("  ...others off",               lambda t, k: "- PROFIT_PROTECT: off" in t, ["ai", "steady", "cruise"]),
     ("  ...rule + call",              lambda t, k: "PROFIT PROTECTION RULE" in t and "--profit-protect <PROFIT_PROTECT>" in t, None),
     ("GROUP_FLAG_PCT knob",           lambda t, k: "- GROUP_FLAG_PCT: " in t, None),

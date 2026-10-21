@@ -72,6 +72,15 @@ CHECKS = [
     # 2026-10-18: decision inputs - EVENTS block in the brief, DECISION SCORECARD in Friday retros.
     ("EVENTS_BLOCK knob",             lambda t, k: "- EVENTS_BLOCK: on" in t, None),
     ("retro reads the scorecard",     lambda t, k: "DECISION SCORECARD (Friday retros" in t, None),
+    # 2026-10-18: exits and groups - Bold and Rocket on, others off.
+    ("PROFIT_PROTECT knob",           lambda t, k: "- PROFIT_PROTECT: " in t, None),
+    ("  ...bold/rocket on since",     lambda t, k: "- PROFIT_PROTECT: 2026-10-21" in t, ["bold", "rocket"]),
+    ("  ...others off",               lambda t, k: "- PROFIT_PROTECT: off" in t, ["ai", "steady", "cruise"]),
+    ("  ...rule + call",              lambda t, k: "PROFIT PROTECTION RULE" in t and "--profit-protect <PROFIT_PROTECT>" in t, None),
+    ("GROUP_FLAG_PCT knob",           lambda t, k: "- GROUP_FLAG_PCT: " in t, None),
+    ("  ...bold 38 / rocket 35",      lambda t, k: ("- GROUP_FLAG_PCT: 38" in t and k == "bold") or ("- GROUP_FLAG_PCT: 35" in t and k == "rocket"), ["bold", "rocket"]),
+    ("  ...others off",               lambda t, k: "- GROUP_FLAG_PCT: off" in t, ["ai", "steady", "cruise"]),
+    ("  ...group rule + call",        lambda t, k: "GROUP EXPOSURE RULE" in t and "--group-flag <GROUP_FLAG_PCT>" in t, None),
     ("  ...others average_cost",      lambda t, k: "- DRAWDOWN_ANCHOR: average_cost" in t, ["ai", "steady", "cruise", "bold"]),
     ("  ...context gets the anchor",  lambda t, k: "--dd-anchor <DRAWDOWN_ANCHOR>" in t, None),
     ("  ...rule measures from anchor", lambda t, k: "FROM ITS ANCHOR COST" in t and "FROM AVERAGE COST" not in t, None),
