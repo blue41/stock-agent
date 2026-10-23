@@ -1,0 +1,409 @@
+{
+  "version": 1,
+  "about": "Every approved change to the stock-agent funds: what it was for, the one number that shows it, how to judge it, and how to undo it. Read by ops/change_review.py. Status and decisions change only through 'change_review.py decide', which logs who decided and why. Created 2026-10-23 (Ian: yes).",
+  "verdict_rules": {
+    "fix": "VERIFIED when the data check is clean over min_n sessions; BROKEN when it is not. A fix is never reverted because P/L moved.",
+    "rule": "Judged on the decisions it touches (decision ledger, excess return vs SPY), never on fund P/L. KEEP at or above keep_if, REVERT? at or below revert_if, otherwise INCONCLUSIVE. Under min_n decisions = EXTEND.",
+    "process": "Judged on cost or volume per session against the sessions before. Same thresholds as rule."
+  },
+  "changes": [
+    {
+      "id": "C01-claude-code-rounds",
+      "title": "Fund rounds moved from Cowork to local Claude Code tasks, with the round-cost rules",
+      "type": "process",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket"
+      ],
+      "approved": "2026-10-14",
+      "effective": "2026-10-16",
+      "source": "Ian chose local Claude Code tasks over cloud routines (Oct 14); round-cost rules added after the first Claude Code day (Oct 15).",
+      "hypothesis": "Same rounds, same quality, lower token cost per round.",
+      "metric": {
+        "type": "round_cost",
+        "window": 5,
+        "direction": -1
+      },
+      "rule": {
+        "min_n": 5,
+        "keep_if": 5,
+        "revert_if": -15
+      },
+      "guards": [
+        "Runs per day must not fall (24 expected per fund).",
+        "Cruise moved from sonnet-5 to sonnet-5-5 in the cutover, so its cost change is not like for like."
+      ],
+      "review_on": "2026-10-30",
+      "revert": "Re-enable the Cowork fund tasks and pause the Claude Code ones (ops/switch_to_claude_code.py has the reverse path).",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C02-repeat-add-pause-lift",
+      "title": "Repeat-add pause lifts on price recovery only",
+      "type": "rule",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket"
+      ],
+      "approved": "2026-10-16",
+      "effective": "2026-10-19",
+      "source": "commit 64de571",
+      "hypothesis": "No averaging into a falling name until it has recovered, so adds made after a pause beat SPY more often.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "add_below",
+          "add_above"
+        ],
+        "horizon": 10,
+        "direction": 1
+      },
+      "rule": {
+        "min_n": 4,
+        "keep_if": 0.5,
+        "revert_if": -1.5
+      },
+      "guards": [
+        "Counts every add, not only adds after a pause lift - the journal does not yet tag pause lifts."
+      ],
+      "review_on": "2026-11-13",
+      "revert": "git revert 64de571 and restore the prompt bullet from ops/.config-backups / the Oct 16 patch script.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C03-bold-trim-to-fund",
+      "title": "Bold: TRIM_TO_FUND on (a trim may fund a new starter when cash is spent)",
+      "type": "rule",
+      "funds": [
+        "bold"
+      ],
+      "controls": [
+        "ai",
+        "rocket"
+      ],
+      "approved": "2026-10-16",
+      "effective": "2026-10-19",
+      "source": "commit c0a0b93 (audit decision 6)",
+      "hypothesis": "Bold, stuck at its cash floor, opens new names again and they beat SPY.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "new"
+        ],
+        "horizon": 10,
+        "direction": 1
+      },
+      "rule": {
+        "min_n": 2,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [
+        "Bold made zero trades for 22 sessions to Oct 21 - if it still opens nothing, the knob is not doing anything (report says so as n = 0)."
+      ],
+      "review_on": "2026-11-13",
+      "revert": "Set TRIM_TO_FUND: off in Scheduled/ai-trading-bold/SKILL.md.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C04-rocket-drawdown-anchor",
+      "title": "Rocket: drawdown line measured from the stricter of average cost and first lot",
+      "type": "rule",
+      "funds": [
+        "rocket"
+      ],
+      "approved": "2026-10-16",
+      "effective": "2026-10-19",
+      "source": "commits c0a0b93, 64de571 (audit decision 7)",
+      "hypothesis": "Averaging down can no longer hide a drawdown, so reassessment verdicts get better: HOLDs that then beat SPY, SELLs that then lag it.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "reassess"
+        ],
+        "horizon": 10,
+        "direction": 1
+      },
+      "rule": {
+        "min_n": 3,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [],
+      "review_on": "2026-11-13",
+      "revert": "Set DRAWDOWN_ANCHOR: average_cost in Scheduled/ai-trading-rocket/SKILL.md.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C05-named-candidate",
+      "title": "NAMED_CANDIDATE: each brief arms or names-and-rejects one new idea (AI, Bold, Rocket)",
+      "type": "rule",
+      "funds": [
+        "ai",
+        "bold",
+        "rocket"
+      ],
+      "approved": "2026-10-18",
+      "effective": "2026-10-19",
+      "source": "commits bbc0c61, e7b9fc7",
+      "hypothesis": "Forcing one idea a day surfaces good names, and the ones it PASSES on are the right passes (they lag SPY).",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "candidate:PASSED"
+        ],
+        "horizon": 10,
+        "direction": -1,
+        "baseline": "zero"
+      },
+      "rule": {
+        "min_n": 6,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [
+        "Also read ARMED candidates: how many filled, and how they did (shown in the detail)."
+      ],
+      "review_on": "2026-11-13",
+      "revert": "Set NAMED_CANDIDATE: off in the three fund prompts.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C06-profit-protect",
+      "title": "Profit protection on for Bold and Rocket",
+      "type": "rule",
+      "funds": [
+        "bold",
+        "rocket"
+      ],
+      "approved": "2026-10-21",
+      "effective": "2026-10-21",
+      "source": "commit 01c703b (Ian: apply, Oct 21)",
+      "hypothesis": "Winners stop round-tripping: names sold on a give-back line then lag SPY.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "sell"
+        ],
+        "horizon": 10,
+        "direction": -1,
+        "baseline": "zero"
+      },
+      "rule": {
+        "min_n": 3,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [
+        "Counts every sell in these funds, not only give-back exits - check the detail."
+      ],
+      "review_on": "2026-11-20",
+      "revert": "Set PROFIT_PROTECT: off in the Bold and Rocket prompts.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C07-group-flag-bold-rocket",
+      "title": "GROUP flag on for Bold (semis 38) and Rocket (AI-infra basket 35)",
+      "type": "rule",
+      "funds": [
+        "bold",
+        "rocket"
+      ],
+      "controls": [
+        "cruise"
+      ],
+      "approved": "2026-10-21",
+      "effective": "2026-10-21",
+      "source": "commit 01c703b (Ian: apply, Oct 21)",
+      "hypothesis": "Fewer and better adds into a theme the fund is already heavy in.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "new",
+          "add_below",
+          "add_above"
+        ],
+        "tickers": "group",
+        "horizon": 10,
+        "direction": 1
+      },
+      "rule": {
+        "min_n": 3,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [
+        "Also compare the NUMBER of adds into the group per 10 sessions before and after (shown in the detail)."
+      ],
+      "review_on": "2026-11-20",
+      "revert": "Set GROUP_FLAG_PCT: off in the Bold and Rocket prompts.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C08-baseline-off-by-one",
+      "title": "Fix: day baseline was two sessions back when Yahoo had no bar for today",
+      "type": "fix",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket",
+        "steady"
+      ],
+      "approved": "2026-10-19",
+      "effective": "2026-10-20",
+      "source": "commit f7351b3",
+      "hypothesis": "Every day-P/L baseline equals the previous session close.",
+      "metric": {
+        "type": "pin_mismatch"
+      },
+      "rule": {
+        "min_n": 5
+      },
+      "guards": [
+        "Daily pin checks only exist from Oct 23; this shares C10's check."
+      ],
+      "review_on": "2026-10-30",
+      "revert": "Not to be reverted on P/L. git revert f7351b3 only if the check shows it wrong.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C09-day-pl-same-day-fills",
+      "title": "Fix: day P/L counts shares bought or sold today at their fill price",
+      "type": "fix",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket",
+        "steady"
+      ],
+      "approved": "2026-10-21",
+      "effective": "2026-10-21",
+      "source": "commit c52fb6d (Rocket CONFIG SUGGESTION (e))",
+      "hypothesis": "Day P/L on a trade day matches the platform's own field.",
+      "metric": {
+        "type": "manual",
+        "note": "Covered by the regression suite (day_pl_adjustment). Confirm on the next trade day that the retro does not report a day-P/L mismatch."
+      },
+      "rule": {},
+      "guards": [],
+      "review_on": "2026-10-30",
+      "revert": "git revert c52fb6d",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C10-pin-from-daily-close",
+      "title": "Fix: day baseline pinned from the last daily close, not the first quote of the day",
+      "type": "fix",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket",
+        "steady"
+      ],
+      "approved": "2026-10-23",
+      "effective": "2026-10-23",
+      "source": "commit bb7cc43 (Rocket CONFIG SUGGESTION (i)); on Oct 23 13 of 37 pins were stale before the fix",
+      "hypothesis": "Zero pins that differ from the previous session close.",
+      "metric": {
+        "type": "pin_mismatch"
+      },
+      "rule": {
+        "min_n": 5
+      },
+      "guards": [],
+      "review_on": "2026-10-30",
+      "revert": "git checkout pre-oct23-approvals -- src/stock_agent/data/market.py, restart the server. Not to be reverted on P/L.",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C11-ai-group-flag",
+      "title": "AI Fund: GROUP flag 30 with GROUP AI (META GOOGL NVDA TSM SPCX)",
+      "type": "rule",
+      "funds": [
+        "ai"
+      ],
+      "controls": [
+        "cruise"
+      ],
+      "approved": "2026-10-23",
+      "effective": "2026-10-23",
+      "source": "AI Fund retro Oct 22 CONFIG SUGGESTION; Ian approved Oct 23",
+      "hypothesis": "Adds into the AI theme while it is 30 pct+ of the fund become rarer and better; the fund lags SPY less on AI-factor down days.",
+      "metric": {
+        "type": "ledger",
+        "kinds": [
+          "new",
+          "add_below",
+          "add_above"
+        ],
+        "tickers": "group:AI",
+        "horizon": 10,
+        "direction": 1,
+        "since": "2026-07-11"
+      },
+      "rule": {
+        "min_n": 3,
+        "keep_if": 0.5,
+        "revert_if": -2.0
+      },
+      "guards": [
+        "Also compare the NUMBER of AI-group adds per 10 sessions before and after (shown in the detail).",
+        "The AI Fund's before period runs from its Jul 11 inception (the other funds start Aug 27)."
+      ],
+      "review_on": "2026-11-20",
+      "revert": "Set GROUP_FLAG_PCT: off in Scheduled/ai-trading/SKILL.md (old copy in old-copies/2026-10-23-before-approvals).",
+      "status": "live",
+      "history": []
+    },
+    {
+      "id": "C12-drawdown-hold-wording",
+      "title": "round_context marks a drawdown already reassessed HOLD instead of re-requiring it",
+      "type": "process",
+      "funds": [
+        "ai",
+        "bold",
+        "cruise",
+        "rocket"
+      ],
+      "approved": "2026-10-23",
+      "effective": "2026-10-23",
+      "source": "commit bb7cc43 (Rocket CONFIG SUGGESTION (h))",
+      "hypothesis": "Fewer repeat reassessment entries, with no deeper drop going un-reassessed.",
+      "metric": {
+        "type": "journal_rate",
+        "title_regex": "(?i)reassess",
+        "window": 10,
+        "direction": -1
+      },
+      "rule": {
+        "min_n": 5,
+        "keep_if": 10,
+        "revert_if": -25
+      },
+      "guards": [
+        "Check by hand that every name that fell a further step below its reassessed level got a new entry."
+      ],
+      "review_on": "2026-11-06",
+      "revert": "git checkout pre-oct23-approvals -- ops/round_context.py",
+      "status": "live",
+      "history": []
+    }
+  ]
+}
