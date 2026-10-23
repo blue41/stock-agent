@@ -227,6 +227,7 @@ _PIN_PATH = os.environ.get(
     "STOCK_AGENT_DAY_PIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".day_baseline.json"))
 _PIN: dict[str, float] = {}
 _PIN_DAY: str | None = None
+_PIN_UNVERIFIED: dict[str, float] = {}  # ticker -> monotonic time of the last bar attempt
 
 
 def _et_today() -> str:
@@ -239,33 +240,76 @@ def _pin_load(day: str) -> None:
     if _PIN_DAY == day:
         return
     _PIN, _PIN_DAY = {}, day
+    _PIN_UNVERIFIED.clear()
     try:
         import json
         with open(_PIN_PATH) as f:
             saved = json.load(f)
         if saved.get("day") == day:
             _PIN = {k: float(v) for k, v in saved.get("pins", {}).items()}
+            # files written before 2026-10-23 carry no verification record: treat every pin
+            # as unverified so the first call re-checks it against the daily bar
+            unv = saved.get("unverified", list(_PIN)) if "unverified" in saved else list(_PIN)
+            for k in unv:
+                if k in _PIN:
+                    _PIN_UNVERIFIED[k] = float("-inf")
+    except Exception:
+        pass
+
+
+# 2026-10-23 (Rocket CONFIG SUGGESTION (i), Ian approved): the first provider answer of the
+# day is not trustworthy - on Oct 23 13 of 37 pins (CLS, SNDK, GLW, INTC, NVDA ...) were a
+# session stale. The pin now comes from the last DAILY BAR before today; the observed value
+# is only a fallback, pinned as UNVERIFIED and replaced once a bar answers.
+_PIN_RETRY_SEC = 600
+
+
+def _bar_previous_close(ticker: str) -> float | None:
+    """Last daily close strictly before today's ET date (Yahoo history), or None."""
+    try:
+        hist = _yf().Ticker(ticker).history(period="5d")
+        closes = hist["Close"].dropna() if hist is not None and not hist.empty else None
+        if closes is None or closes.empty:
+            return None
+        v = _close_before(closes, _et_date())
+        return v if v is not None and math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _pin_save(day: str) -> None:
+    try:
+        import json
+        tmp = _PIN_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"day": day, "pins": _PIN, "unverified": sorted(_PIN_UNVERIFIED)}, f)
+        os.replace(tmp, _PIN_PATH)
     except Exception:
         pass
 
 
 def pinned_previous_close(ticker: str, observed: float | None) -> float | None:
+    import time
     day = _et_today()
     _pin_load(day)
     t = ticker.strip().upper()
-    if t in _PIN:
+    if t in _PIN and t not in _PIN_UNVERIFIED:
         return _PIN[t]
-    if observed is None or not math.isfinite(observed):
+    if t in _PIN and time.monotonic() - _PIN_UNVERIFIED[t] < _PIN_RETRY_SEC:
+        return _PIN[t]
+    bar = _bar_previous_close(t)
+    if bar is not None:
+        _PIN[t] = float(bar)
+        _PIN_UNVERIFIED.pop(t, None)
+    elif t in _PIN:
+        _PIN_UNVERIFIED[t] = time.monotonic()
+        return _PIN[t]
+    elif observed is None or not math.isfinite(observed):
         return observed
-    _PIN[t] = float(observed)
-    try:
-        import json
-        tmp = _PIN_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"day": day, "pins": _PIN}, f)
-        os.replace(tmp, _PIN_PATH)
-    except Exception:
-        pass
+    else:
+        _PIN[t] = float(observed)
+        _PIN_UNVERIFIED[t] = time.monotonic()
+    _pin_save(day)
     return _PIN[t]
 
 

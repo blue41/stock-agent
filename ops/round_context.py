@@ -320,6 +320,30 @@ def main():
               % str(e)[:60])
     w("POSITIONS (ticker qty avg->px  P/L%  %fund  today%" + ("  first@  fromFirst%" if first else "") + "):")
     flags = []
+
+    # 2026-10-23 (Rocket CONFIG SUGGESTION (h), Ian approved): the DRAWDOWN REASSESSMENT RULE
+    # already says not to repeat a reassessment at the same level, but this flag kept saying
+    # "required this round" after a HOLD was journaled. Look for that HOLD in the name's
+    # registry bullet and in the journal entries already fetched, and say so instead.
+    _hold_re = re.compile(r"(?i:reassess\w*)[^\n]{0,80}?\bHOLD\b")
+
+    def _dd_reassessed(tk):
+        try:
+            if mem_path and os.path.exists(mem_path):
+                for ln in open(mem_path, encoding="utf-8", errors="ignore"):
+                    s = ln.strip()
+                    if (s.startswith("- %s " % tk) or s.startswith("- %s:" % tk)) and _hold_re.search(s):
+                        return "registry"
+        except Exception:
+            pass
+        tk_re = re.compile(r"\b%s\b" % re.escape(tk))
+        for e in entries:
+            body = (e.get("title") or "") + " " + (e.get("body") or "")
+            for m in tk_re.finditer(body):
+                if _hold_re.search(body[max(0, m.start() - 60): m.end() + 260]):
+                    return "journal #%s" % e.get("id", "?")
+        return None
+
     for x in pos:
         pct_fund = 100.0 * x["market_value"] / tv if tv else 0
         pc = x.get("previous_close") or x["price"]
@@ -344,8 +368,14 @@ def main():
             flags.append("%s is %.1f%% of fund (>= CONCENTRATION_FLAG_PCT %.0f) - written justification required"
                          % (x["ticker"], pct_fund, a.conc))
         if dd_pct <= -a.dd:
-            flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
-                         % (x["ticker"], dd_pct, dd_from, a.dd))
+            _seen = _dd_reassessed(x["ticker"])
+            if _seen:
+                flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - already reassessed HOLD (%s): "
+                             "no new entry unless it is a further DRAWDOWN_RETRIGGER_STEP_PCT below the reassessed level "
+                             "(check that level in the registry)" % (x["ticker"], dd_pct, dd_from, a.dd, _seen))
+            else:
+                flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
+                             % (x["ticker"], dd_pct, dd_from, a.dd))
     w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
     # ---- GROUP exposure (GROUP_FLAG_PCT; dormant unless --group-flag > 0; 2026-10-18) -----
     # CONCENTRATION_FLAG_PCT sees single names only; the moves that hurt most were themes
