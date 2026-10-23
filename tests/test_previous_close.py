@@ -188,3 +188,43 @@ def test_market_data_error_when_neither_source_answers(yahoo):
 
     with pytest.raises(market.MarketDataError):
         market.get_quote("CBRS")
+
+
+# --- 2026-10-23: day baseline pinned from the daily bar (Rocket CONFIG SUGGESTION (i)) ---
+
+def _fresh_pins(monkeypatch, tmp_path):
+    from stock_agent.data import market
+    monkeypatch.setattr(market, "_PIN_PATH", str(tmp_path / "pins.json"))
+    monkeypatch.setattr(market, "_PIN", {})
+    monkeypatch.setattr(market, "_PIN_DAY", None)
+    market._PIN_UNVERIFIED.clear()
+    return market
+
+
+def test_pin_prefers_daily_bar_over_stale_observed(monkeypatch, tmp_path):
+    market = _fresh_pins(monkeypatch, tmp_path)
+    monkeypatch.setattr(market, "_bar_previous_close", lambda t: 1260.93)
+    assert market.pinned_previous_close("SNDK", 1378.22) == 1260.93
+    # later calls serve the pin, even with a different observed value
+    assert market.pinned_previous_close("SNDK", 999.0) == 1260.93
+
+
+def test_pin_falls_back_to_observed_then_upgrades_when_bar_answers(monkeypatch, tmp_path):
+    market = _fresh_pins(monkeypatch, tmp_path)
+    answers = {"v": None}
+    monkeypatch.setattr(market, "_bar_previous_close", lambda t: answers["v"])
+    assert market.pinned_previous_close("VLO", 436.75) == 436.75
+    assert "VLO" in market._PIN_UNVERIFIED
+    answers["v"] = 426.28
+    market._PIN_UNVERIFIED["VLO"] = float("-inf")  # retry window elapsed
+    assert market.pinned_previous_close("VLO", 436.75) == 426.28
+    assert "VLO" not in market._PIN_UNVERIFIED
+
+
+def test_pins_from_an_old_file_are_rechecked(monkeypatch, tmp_path):
+    import json
+    market = _fresh_pins(monkeypatch, tmp_path)
+    day = market._et_today()
+    (tmp_path / "pins.json").write_text(json.dumps({"day": day, "pins": {"CLS": 304.61}}))
+    monkeypatch.setattr(market, "_bar_previous_close", lambda t: 269.01)
+    assert market.pinned_previous_close("CLS", 304.61) == 269.01
