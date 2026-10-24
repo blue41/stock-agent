@@ -367,6 +367,13 @@
   .amd th, .amd td { border: 1px solid var(--line-2); padding: 6px 10px; text-align: left; }
   .amd th { color: var(--ink-2); font-weight: 600; background: var(--bg); }
   .amd .muted { color: var(--ink-4); }
+  /* projection (a fund's structured call) rendered in the same panel */
+  .pcall { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 10px 0 4px; font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+  .pdir { font-weight: 600; letter-spacing: 0.04em; }
+  .pdir.up { color: var(--up); } .pdir.down { color: var(--down); } .pdir.flat { color: var(--ink-3); }
+  .precent { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line-2); }
+  .prow { display: flex; gap: 10px; align-items: baseline; margin-top: 6px; font-size: 12px; color: var(--ink-3); }
+  .prow .pdir { min-width: 72px; font-size: 11px; }
   .digest { margin-top: 18px; }
   .digest .dlabel { font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; color: #4f575f; }
   .digest .sent { margin-top: 10px; font-size: 13.5px; line-height: 1.6; color: #cfc3ad; }
@@ -537,6 +544,8 @@
               <button data-r="1D" class="on">1D</button><button data-r="5D">5D</button><button data-r="1M">1M</button><button data-r="6M">6M</button><button data-r="1Y">1Y</button>
             </div>
             <button id="analyzeBtn" class="analyzebtn">Analyze</button>
+            <button id="projectBtn" class="analyzebtn" hidden
+                    title="The selected AI fund's own call on this ticker: direction, confidence, why">Project</button>
           </div>
         </div>
 
@@ -846,6 +855,7 @@ async function loadPortfolios(selectName) {
 function updateTradeLock() {
   const locked = isAIAccount();
   $("tradeBtn").disabled = $("qtyInput").disabled = locked;
+  $("projectBtn").hidden = !locked;   // only an AI fund can make a projection (from its own seat)
   $("tradeHint").textContent = locked
     ? "This account is AI-managed — the agent trades it on its own rounds."
     : marketOpen === false
@@ -1743,8 +1753,8 @@ function promptToken(account) {
 }
 
 /* ---------------- journal / timeline ---------------- */
-const KIND_LABEL = { ai_round: "AI round", trade: "Trade", activity: "Activity", note: "Note" };
-const KIND_CLASS = { ai_round: "jkind gold", trade: "jkind", activity: "jkind plain", note: "jkind gold" };
+const KIND_LABEL = { ai_round: "AI round", projection: "Projection", trade: "Trade", activity: "Activity", note: "Note" };
+const KIND_CLASS = { ai_round: "jkind gold", projection: "jkind gold", trade: "jkind", activity: "jkind plain", note: "jkind gold" };
 
 /* Make any row chart its ticker on click/Enter (shared affordance). */
 function chartable(el, ticker) {
@@ -1952,10 +1962,16 @@ function renderMarkdown(container, md) {
   }
 }
 
+// Analyze and Project share #analysisPanel. Each request takes a generation
+// number; a response whose generation is stale (a newer Analyze/Project started
+// meanwhile) must not write the panel, or the title and body could disagree.
+let analysisGen = 0;
+
 $("analyzeBtn").addEventListener("click", async () => {
   const btn = $("analyzeBtn");
   const ticker = (state.ticker || $("tickerInput").value || "").trim().toUpperCase();
   if (!ticker) return;
+  const gen = ++analysisGen;
   const panel = $("analysisPanel"), body = $("analysisBody");
   btn.disabled = true; btn.textContent = "Analyzing…";
   panel.hidden = false;
@@ -1971,12 +1987,14 @@ $("analyzeBtn").addEventListener("click", async () => {
       body: JSON.stringify({ ticker }),
     });
     const data = await r.json().catch(() => ({}));
+    if (gen !== analysisGen) return;                 // a newer request owns the panel
     if (!r.ok) throw new Error(data.detail || r.statusText);
     const md = document.createElement("div");
     md.className = "amd";
     renderMarkdown(md, data.markdown || "");
     body.replaceChildren(md);
   } catch (e) {
+    if (gen !== analysisGen) return;
     const err = document.createElement("div");
     err.className = "amd muted";
     err.textContent = e.message;
@@ -1986,6 +2004,121 @@ $("analyzeBtn").addEventListener("click", async () => {
   }
 });
 $("analysisClose").addEventListener("click", () => { $("analysisPanel").hidden = true; });
+
+/* ---------------- AI projection: the selected fund's own call on the charted ticker ----- */
+/* POST /api/ai/project → structured fields (never markdown), rendered via textContent. */
+const dirClass = d => "pdir " + (d === "UP" ? "up" : d === "DOWN" ? "down" : "flat");
+function renderProjection(container, p) {
+  container.replaceChildren();
+  const call = document.createElement("div");
+  call.className = "pcall";
+  const dir = document.createElement("span");
+  dir.className = dirClass(p.direction);
+  dir.textContent = p.direction || "—";
+  call.appendChild(dir);
+  const add = t => { const s = document.createElement("span"); s.textContent = t; call.appendChild(s); };
+  if (typeof p.confidence === "number") add(`confidence ${Math.round(p.confidence * 100)}%`);
+  add(`next ${p.horizon_sessions} sessions`);
+  if (typeof p.expected_move_pct === "number") {
+    add(`expected ${fmtPct(p.expected_move_pct)} (${fmtPct(p.range_low_pct)} to ${fmtPct(p.range_high_pct)})`);
+  }
+  if (typeof p.price_at === "number") add(`from ${fmtMoney(p.price_at)}`);
+  container.appendChild(call);
+
+  const md = document.createElement("div");
+  md.className = "amd";
+  const para = (label, text) => {
+    if (!text) return;
+    const el = document.createElement("p");
+    if (label) { const b = document.createElement("strong"); b.textContent = label + " "; el.appendChild(b); }
+    el.appendChild(document.createTextNode(text));
+    md.appendChild(el);
+  };
+  const list = (label, items) => {
+    if (!Array.isArray(items) || !items.length) return;
+    const h = document.createElement("h3"); h.textContent = label; md.appendChild(h);
+    const ul = document.createElement("ul");
+    items.forEach(t => { const li = document.createElement("li"); li.textContent = t; ul.appendChild(li); });
+    md.appendChild(ul);
+  };
+  para("", p.summary);
+  para("Why:", p.thesis);
+  list("Drivers", p.drivers);
+  list("Risks", p.risks);
+  para("Wrong if:", p.invalidation);
+  container.appendChild(md);
+}
+
+async function appendEarlierProjections(container, ticker, excludeId, gen) {
+  try {
+    const r = await fetch(`/api/ai/projections?ticker=${encodeURIComponent(ticker)}&limit=6`);
+    if (!r.ok || gen !== analysisGen) return;
+    const items = (await r.json()).filter(it => it.id !== excludeId).slice(0, 5);
+    if (!items.length || gen !== analysisGen) return;
+    const box = document.createElement("div");
+    box.className = "precent";
+    const head = document.createElement("div");
+    head.className = "eyebrow";
+    head.textContent = `Earlier calls on ${ticker}`;
+    box.appendChild(head);
+    items.forEach(it => {
+      const row = document.createElement("div");
+      row.className = "prow";
+      const d = document.createElement("span");
+      d.className = dirClass(it.direction);
+      d.textContent = it.direction || "—";
+      const t = document.createElement("span");
+      const soFar = typeof it.move_pct === "number"
+        ? ` · ${fmtPct(it.move_pct)} so far${it.on_track === true ? " ✓" : it.on_track === false ? " ✗" : ""}`
+        : "";
+      t.textContent = `${fmtDateOnly(it.at)} · ${it.account} · ${Math.round((it.confidence || 0) * 100)}% · `
+        + `${it.horizon_sessions}s from ${fmtMoney(it.price_at)}${soFar}`;
+      row.append(d, t);
+      box.appendChild(row);
+    });
+    container.appendChild(box);
+  } catch { /* the new call is already on screen; earlier ones are a bonus */ }
+}
+
+$("projectBtn").addEventListener("click", async () => {
+  const btn = $("projectBtn");
+  const ticker = (state.ticker || $("tickerInput").value || "").trim().toUpperCase();
+  const fund = state.account;
+  if (!ticker || !isAIAccount()) return;
+  const gen = ++analysisGen;
+  const panel = $("analysisPanel"), body = $("analysisBody");
+  btn.disabled = true; btn.textContent = "Projecting…";
+  panel.hidden = false;
+  $("analysisTitle").textContent = `Projection — ${ticker} · ${fund}`;
+  const wait = document.createElement("div");
+  wait.className = "amd muted";
+  wait.textContent = `${fund} is reading ${ticker} from its own book and making a call…`;
+  body.replaceChildren(wait);
+  // Token-protected fund → send its token; on 401 prompt once and retry (as for trades).
+  const post = () => fetch("/api/ai/project", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders(fund) },
+    body: JSON.stringify({ ticker, fund }),
+  });
+  try {
+    let r = await post();
+    if (r.status === 401 && promptToken(fund)) r = await post();
+    const data = await r.json().catch(() => ({}));
+    if (gen !== analysisGen) return;                   // a newer request owns the panel
+    if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : r.statusText);
+    renderProjection(body, data);
+    appendEarlierProjections(body, ticker, data.id, gen);
+    refreshJournal();                                   // the call is a journal entry
+  } catch (e) {
+    if (gen !== analysisGen) return;
+    const err = document.createElement("div");
+    err.className = "amd muted";
+    err.textContent = e.message;
+    body.replaceChildren(err);
+  } finally {
+    btn.disabled = false; btn.textContent = "Project";
+  }
+});
 
 /* ---------------- AI trader ---------------- */
 let aiPanelEnabled = false;

@@ -39,7 +39,7 @@ web/app.py (FastAPI + background loops)   cli.py (Typer)
         └────────────┬────────────────────────┘
              portfolio/service.py  (accounts, ledger, orders, journal, tokens)
              portfolio/performance.py  (windowed reconstruction)
-             ai/  (analyst, trader, summarizer — Claude via config.model)
+             ai/  (analyst, trader, summarizer, projection — Claude via config.model)
              data/  (market.py: yfinance/Finnhub quotes · stream.py: PriceHub)
              db/  (SQLAlchemy models + additive migrations)
 ```
@@ -78,11 +78,22 @@ web/app.py (FastAPI + background loops)   cli.py (Typer)
   fills the queue at the open. CLI `buy`/`sell`, `POST /api/trade`, and the
   AI trader all use this path; only explicit-price trades bypass it.
 - **The journal is the audit surface.** `journal_entries` holds notes,
-  `ai_round` records, and `activity` events (written best-effort by
-  `service._log` on mutations); trades are **merged in at read time** by
-  `service.timeline()`, never duplicated into the journal. Digests
+  `ai_round` records, `projection` calls, and `activity` events (written
+  best-effort by `service._log` on mutations); trades are **merged in at read
+  time** by `service.timeline()`, never duplicated into the journal. Digests
   (`ai/summarizer.py`) are stored on the entry; a skip sentinel marks entries
   too short to summarize.
+- **Projections are journal entries, not a table.** `ai/projection.py` asks
+  Claude, from one AI fund's seat (its position, fill rationale and journal
+  mentions of the ticker), for a structured call — direction, confidence,
+  `horizon_sessions` (default 20, the scorecard's longest), expected band,
+  thesis, drivers, risks, invalidation — and stores it with
+  `kind="projection"`: the fields in `payload`, a readable rendering in
+  `body`, `price_at` so it can be checked later. `POST /api/ai/project` is
+  token-gated like `/api/ai/run`; `GET /api/ai/projections` is an open read
+  that adds `move_pct`/`on_track` from the quote cache (a check-in, not a
+  grade). New kinds must be added to `journals.html`'s `KIND_GROUP` or they
+  show under no filter tab.
 - **`/api/context` is the one-call view for outside agents** (the companion
   LINE bot uses it): accounts → portfolios → positions/orders/recent trades,
   plus fleet totals and market state. It shares `_portfolio_snapshot()` with
@@ -156,9 +167,11 @@ against a live token).
 `CLAUDE_CODE_OAUTH_TOKEN` / `STOCK_AGENT_USE_OAUTH_TOKEN` — alternate auth for
 `ai/client.py:build_client`, using a Claude Code subscription OAuth token
 (`claude setup-token`) instead of `ANTHROPIC_API_KEY`. Covers the analyst
-(`ai/analyst.py`) and journal summarizer (`ai/summarizer.py`) only — the AI
-trader (`ai/trader.py`) always uses `ANTHROPIC_API_KEY` directly, since its
-trade decisions are driven by an external client. **Off by default**
+(`ai/analyst.py`), journal summarizer (`ai/summarizer.py`) and projections
+(`ai/projection.py`) only — the AI trader (`ai/trader.py`) always uses
+`ANTHROPIC_API_KEY` directly, since its trade decisions are driven by an
+external client. `ai/client.py:auth_mode()` names the path in use; stored AI
+output (projection payloads) records it. **Off by default**
 (`STOCK_AGENT_USE_OAUTH_TOKEN` must be `1`/`true`/`yes`). Consider whether your
 Claude subscription terms permit programmatic use before enabling.
 

@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 import typer
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.table import Table
 
 from .db.models import TradeSide
@@ -343,6 +344,125 @@ def ai_run(
         px = f" @ {_money(d['price'])}" if d.get("price") else ""
         err = f" [red]({d['error']})[/red]" if d.get("error") else ""
         console.print(f"  {mark} {d['action']} {d['quantity']:g} {d['ticker']}{px} — {d['rationale']}{err}")
+
+
+@app.command("ai-project")
+def ai_project(
+    ticker: str,
+    fund: str = typer.Option(
+        None, "--fund", help="AI account or portfolio name (default: the original AI fund)."
+    ),
+    horizon: int = typer.Option(
+        20, "--horizon", help="Trading sessions ahead (20 = the scorecard's longest horizon)."
+    ),
+    lookback: int = typer.Option(120, help="Days of history behind the snapshot."),
+):
+    """Ask an AI fund where a stock is heading and why (needs an AI credential).
+
+    The call is made from the fund's seat and recorded in its journal, so it
+    can be read back with `stock-agent projections` and checked later.
+    """
+    from .ai.analyst import AIUnavailableError
+    from .ai.projection import project
+    from .data.market import MarketDataError
+
+    init_engine()
+    with get_session() as s:
+        service.ensure_base_accounts(s)
+        try:
+            acct = service.resolve_ai_account(s, fund)
+        except service.PortfolioError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        try:
+            with console.status(f"{escape(acct.name)} is projecting {escape(ticker.upper())}…"):
+                p = project(s, acct, ticker, horizon_sessions=horizon, lookback_days=lookback)
+        except (AIUnavailableError, MarketDataError, ValueError) as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            raise typer.Exit(1)
+
+    _print_projection(p)
+    console.print(
+        "\n[dim]Educational simulation, not financial advice. Projections are uncertain.[/dim]"
+    )
+
+
+def _direction_markup(direction: str) -> str:
+    color = {"UP": "green", "DOWN": "red"}.get(direction, "dim")
+    return f"[{color}]{direction}[/{color}]"
+
+
+def _print_projection(p: dict) -> None:
+    # Model text and account names are escaped: Rich would otherwise parse a
+    # stray "[/bold]" in a thesis as markup (and raise on an orphan close tag).
+    console.print(
+        f"[bold]{escape(p['ticker'])}[/bold] — {escape(p['account'])} · "
+        f"{_direction_markup(p['direction'])} ({p['confidence']:.0%}) over "
+        f"{p['horizon_sessions']} sessions · expected {_pct(p['expected_move_pct'])} "
+        f"({_pct(p['range_low_pct'])} to {_pct(p['range_high_pct'])}) from {_money(p['price_at'])}"
+    )
+    if p.get("summary"):
+        console.print(f"  {escape(p['summary'])}")
+    if p.get("thesis"):
+        console.print(f"  [bold]Why:[/bold] {escape(p['thesis'])}")
+    for label, key in (("Drivers", "drivers"), ("Risks", "risks")):
+        if p.get(key):
+            console.print(f"  [bold]{label}:[/bold]")
+            for item in p[key]:
+                console.print(f"    • {escape(item)}")
+    if p.get("invalidation"):
+        console.print(f"  [bold]Wrong if:[/bold] {escape(p['invalidation'])}")
+
+
+@app.command("projections")
+def projections_list(
+    fund: str = typer.Option(None, "--fund", help="One AI fund (default: every AI fund)."),
+    ticker: str = typer.Option(None, "--ticker", help="Only this symbol."),
+    limit: int = typer.Option(10, min=1, help="How many, newest first."),
+):
+    """Recent projections by the AI funds, newest first."""
+    from .ai.projection import list_projections, public_projection
+
+    init_engine()
+    with get_session() as s:
+        if fund:
+            try:
+                ids = [service.resolve_ai_account(s, fund).id]
+            except service.PortfolioError as exc:
+                console.print(f"[red]{exc}[/red]")
+                raise typer.Exit(1)
+        else:
+            ids = [a.id for a in service.list_ai_accounts(s)]
+        items = [
+            public_projection(e)
+            for e in list_projections(s, account_ids=ids, ticker=ticker, limit=limit)
+        ]
+    if not items:
+        console.print("[dim]No projections yet.[/dim]")
+        return
+    table = Table(title="Projections")
+    table.add_column("When")
+    table.add_column("Fund", style="bold")
+    table.add_column("Ticker", style="bold")
+    table.add_column("Call")
+    table.add_column("Conf", justify="right")
+    table.add_column("Horizon", justify="right")
+    table.add_column("Expected", justify="right")
+    table.add_column("From", justify="right")
+    table.add_column("Summary")
+    for p in items:
+        table.add_row(
+            _local(p["at"]),
+            escape(p["account"]),
+            escape(p["ticker"]),
+            _direction_markup(p["direction"]),
+            f"{p['confidence']:.0%}",
+            f"{p['horizon_sessions']}s",
+            _pct(p["expected_move_pct"]),
+            _money(p["price_at"]),
+            escape(p.get("summary") or ""),
+        )
+    console.print(table)
 
 
 @app.command("ai-funds")
