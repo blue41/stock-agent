@@ -241,6 +241,28 @@ class AnalyzeRequest(BaseModel):
     lookback_days: int = Field(default=365, ge=30, le=1825)
 
 
+class ProjectRequest(BaseModel):
+    # Unknown keys fail loudly (422), as for trades: a scheduler that misspells
+    # "fund" must not silently project on the default fund.
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str = Field(min_length=1, max_length=12)
+    # Which AI fund makes the call: account name or portfolio name. Omitted →
+    # the default (original) AI fund, as for /api/ai/run.
+    fund: str | None = None
+    # Trading sessions ahead; 20 lines up with the decision scorecard's +20.
+    horizon_sessions: int = Field(default=20, ge=1, le=250)
+    lookback_days: int = Field(default=120, ge=30, le=1825)
+
+    @field_validator("ticker")
+    @classmethod
+    def _ticker_not_blank(cls, v: str) -> str:
+        v = (v or "").strip().upper()
+        if not v:  # "  " passes min_length; make it a 422, not a 502 from the model path
+            raise ValueError("ticker must not be blank")
+        return v
+
+
 # --------------------------------------------------------------------------- #
 # Routes
 # --------------------------------------------------------------------------- #
@@ -1002,17 +1024,22 @@ def api_analyze(body: AnalyzeRequest) -> dict:
 # --------------------------------------------------------------------------- #
 # AI trader
 # --------------------------------------------------------------------------- #
-def _resolve_ai(s, selector: str | None = None):
-    """(account, portfolio) for the named AI fund, or the default AI fund.
+def _resolve_ai_account(s, selector: str | None = None):
+    """The named AI account, or the default AI account.
 
     ``selector`` accepts the account name or the portfolio name. Unknown names
     are 404; a real account that simply is not an AI account is 400 — the
     distinction matters when a scheduler is misconfigured.
     """
     try:
-        acct = service.resolve_ai_account(s, selector)
+        return service.resolve_ai_account(s, selector)
     except service.PortfolioError as exc:
         raise HTTPException(400 if "not an AI account" in str(exc) else 404, str(exc))
+
+
+def _resolve_ai(s, selector: str | None = None):
+    """(account, portfolio) for the named AI fund, or the default AI fund."""
+    acct = _resolve_ai_account(s, selector)
     try:
         return acct, service.ai_portfolio(s, acct)
     except service.PortfolioError as exc:
@@ -1118,6 +1145,76 @@ def ai_trades(limit: int = 20, fund: str | None = None) -> list[dict]:
             }
             for t in trades
         ]
+
+
+# --------------------------------------------------------------------------- #
+# Projections: a fund's call on where a ticker is heading, and why
+# --------------------------------------------------------------------------- #
+@app.post("/api/ai/project")
+def ai_project(body: ProjectRequest, authorization: str | None = Header(None)) -> dict:
+    """Ask an AI fund where a ticker is heading over the horizon, and why.
+
+    The call is made from the fund's seat (its position, trade rationale and
+    journal mentions are in the prompt) and recorded in its journal as a
+    ``projection`` entry. Gated like /api/ai/run: the fund's own token when one
+    is issued. Uses the analyst's credential flag — ANTHROPIC_API_KEY, or the
+    Claude Code OAuth token when STOCK_AGENT_USE_OAUTH_TOKEN is on. Educational
+    simulation, not advice.
+    """
+    from ..ai.analyst import AIUnavailableError
+    from ..ai.projection import project
+
+    with get_session() as s:
+        acct = _resolve_ai_account(s, body.fund)
+        _require_ai_auth(s, authorization, acct)
+        try:
+            return project(
+                s,
+                acct,
+                body.ticker,
+                horizon_sessions=body.horizon_sessions,
+                lookback_days=body.lookback_days,
+            )
+        except AIUnavailableError as exc:
+            raise HTTPException(400, str(exc))
+        except MarketDataError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:  # surface model/data errors readably
+            raise HTTPException(502, f"Projection failed: {exc}")
+
+
+@app.get("/api/ai/projections")
+def ai_projections(
+    fund: str | None = None, ticker: str | None = None, limit: int = 20, progress: int = 1
+) -> list[dict]:
+    """Recent projections, newest first (open — observability, like /api/ai/trades).
+
+    ``fund`` selects one AI fund by account or portfolio name; omitted → every
+    AI fund. ``ticker`` narrows to one symbol. With ``progress=1`` (default)
+    each item also carries ``price_now`` / ``move_pct`` / ``on_track`` from the
+    quote cache: how the call is doing so far, not a final grade.
+    """
+    from ..ai.projection import list_projections, public_projection
+    from ..ai.projection import progress as _progress
+
+    limit = max(1, min(limit, 200))
+    with get_session() as s:
+        if fund:
+            ids = [_resolve_ai_account(s, fund).id]
+        else:
+            ids = [a.id for a in service.list_ai_accounts(s)]
+        items = [
+            public_projection(e)
+            for e in list_projections(s, account_ids=ids, ticker=ticker, limit=limit)
+        ]
+    if progress:
+        prices: dict[str, float | None] = {}
+        for it in items:
+            t = it["ticker"]
+            if t not in prices:
+                prices[t] = _live_price(t)
+            it.update(_progress(it, prices[t]))
+    return items
 
 
 # --------------------------------------------------------------------------- #
