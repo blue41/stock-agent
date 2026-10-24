@@ -56,6 +56,9 @@ class JournalEntry(Base):
       - "note":     human-written reasoning/annotation
       - "ai_round": full record of an AI trading round (research, summary,
                     every decision incl. HOLDs and rejected orders)
+      - "projection": an AI fund's structured call on where a ticker is
+                    heading and why (ai/projection.py); the fields live in
+                    ``payload``, the body is a readable rendering
       - "activity": system events (account/portfolio created, token issued...)
     Trades themselves live in the immutable trade ledger and are merged into
     the timeline at read time — never duplicated here.

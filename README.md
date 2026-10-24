@@ -75,6 +75,8 @@ stock-agent performance growth --from 2026-01-01 --to 2026-06-30
 
 # AI trader (its own account + fund; needs ANTHROPIC_API_KEY)
 stock-agent ai-run                                # one trading round (HOLD is valid)
+stock-agent ai-project NVDA --fund "Bold AI Fund" # the fund's call: direction, confidence, why
+stock-agent projections --ticker NVDA             # earlier calls, newest first
 stock-agent token issue                           # agent token for the HTTP API
 stock-agent journal list "AI Trader"              # full reasoning per round
 stock-agent journal add "note text" --account default
@@ -132,7 +134,8 @@ src/stock_agent/
     service.py         # accounts, portfolios, trades, tokens, journal
     performance.py     # windowed gain/loss reconstruction
   ai/
-    analyst.py         # Claude analysis + projection
+    analyst.py         # Claude analysis + projection (markdown, for a reader)
+    projection.py      # a fund's structured call on a ticker, journaled
     trader.py          # the AI trader: research → decide → execute → journal
   web/                 # FastAPI backend + live dashboard (vanilla JS + SVG)
   cli.py               # Typer CLI

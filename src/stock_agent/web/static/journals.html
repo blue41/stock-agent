@@ -276,10 +276,10 @@ const fmtTimeOnly = (v, o) => new Date(v).toLocaleTimeString(undefined, dtOpts(o
 const dayKey = v => new Date(v).toLocaleDateString("en-CA", dtOpts({ year: "numeric", month: "2-digit", day: "2-digit" }));
 
 const AGENT_COLORS = ["#c9a86a", "#7fa8d6", "#5fd39a", "#e8705f", "#8f7fb8", "#6fb69a", "#a68c7a", "#5f7d8c"];
-const KIND_LABEL = { ai_round: "AI round", trade: "Trade", activity: "Activity", note: "Note" };
-const KIND_CLASS = { ai_round: "jkind gold", trade: "jkind", activity: "jkind plain", note: "jkind gold" };
-// UI kind groups → timeline kinds (AI rounds count as notes)
-const KIND_GROUP = { note: ["note", "ai_round"], trade: ["trade"], activity: ["activity"] };
+const KIND_LABEL = { ai_round: "AI round", projection: "Projection", trade: "Trade", activity: "Activity", note: "Note" };
+const KIND_CLASS = { ai_round: "jkind gold", projection: "jkind gold", trade: "jkind", activity: "jkind plain", note: "jkind gold" };
+// UI kind groups → timeline kinds (AI rounds and projections count as notes)
+const KIND_GROUP = { note: ["note", "ai_round", "projection"], trade: ["trade"], activity: ["activity"] };
 
 const state = {
   accounts: [], items: [],
