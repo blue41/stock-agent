@@ -23,6 +23,12 @@ def _using_oauth(config: Config) -> bool:
     return bool(config.use_oauth_token and config.anthropic_oauth_token)
 
 
+def auth_mode(config: Config) -> str:
+    """Which credential a call will use: ``"oauth"`` or ``"api_key"``.
+    Recorded on stored AI output so a result can be traced to its auth path."""
+    return "oauth" if _using_oauth(config) else "api_key"
+
+
 def build_client(config: Config) -> Any:
     from anthropic import Anthropic
 
