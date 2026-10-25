@@ -1264,6 +1264,74 @@ def _run_ledger(key: str) -> dict:
     return json.loads(lines[-1])
 
 
+# --------------------------------------------------------------------------- #
+# Change review (ops/change_review.py, run out of process; 2026-10-25)
+# --------------------------------------------------------------------------- #
+# Every approved change and how it is doing against its pre-set keep / revert
+# lines. Same shape as the scorecard: a plain ``def`` handler, the tool runs as a
+# subprocess on the venv python (it calls this server back for the ledger), the
+# result is cached 30 minutes, ``?refresh=1`` re-measures. When a re-measure
+# fails, the last saved reading (ops/change_metrics/latest.json) is served with
+# ``stale: true`` instead of an error, so the panel never goes blank.
+_CHANGES_TTL = 30 * 60.0
+_changes_cache: list = []  # [(monotonic, payload)]
+_changes_lock = Lock()
+_CHANGE_REVIEW = _REPO_ROOT / "ops" / "change_review.py"
+_CHANGES_LATEST = _REPO_ROOT / "ops" / "change_metrics" / "latest.json"
+
+
+def _run_change_review() -> dict:
+    """``ops/change_review.py snapshot`` on the venv python; raises on any failure."""
+    py = _REPO_ROOT / ".venv" / "bin" / "python"
+    cmd = [str(py) if py.exists() else sys.executable, str(_CHANGE_REVIEW), "snapshot"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=240, cwd=str(_REPO_ROOT))
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+        raise RuntimeError(f"change_review exited {r.returncode}: " + " | ".join(tail))
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError("change_review printed nothing")
+    return json.loads(lines[-1])
+
+
+def _changes_payload(d: dict, stale: bool = False, error: str | None = None) -> dict:
+    keep = ("id", "title", "type", "funds", "effective", "review_on", "verdict", "why",
+            "effect", "n", "unit", "detail", "guards", "error")
+    slim = lambda items: [{k: it.get(k) for k in keep} for it in (items or [])]  # noqa: E731
+    out = {"day": d.get("day"), "generated_at": d.get("generated_at"),
+           "due": slim(d.get("due")), "interim": slim(d.get("interim")),
+           "closed": list(d.get("closed") or []), "stale": stale}
+    if error:
+        out["error"] = error
+    return out
+
+
+@app.get("/api/changes")
+def changes(refresh: int = 0) -> dict:
+    """Live changes under review: due ones with a verdict, the rest as interim readings.
+
+    Open, like the other observability reads. 503 only when the measure fails AND
+    there is no saved reading to fall back on.
+    """
+    now = time.monotonic()
+    if not refresh:
+        with _changes_lock:
+            hit = _changes_cache[0] if _changes_cache else None
+        if hit and now - hit[0] < _CHANGES_TTL:
+            return hit[1]
+    try:
+        payload = _changes_payload(_run_change_review())
+    except Exception as exc:  # subprocess error, timeout, bad JSON
+        try:
+            saved = json.loads(_CHANGES_LATEST.read_text())
+        except Exception:
+            raise HTTPException(503, f"Change review failed: {exc}")
+        payload = _changes_payload(saved, stale=True, error=str(exc)[:300])
+    with _changes_lock:
+        _changes_cache[:] = [(now, payload)]
+    return payload
+
+
 @app.get("/api/ai/scorecard")
 def ai_scorecard(fund: str, refresh: int = 0) -> dict:
     """One fund's Decision Scorecard: the retro's text block plus a compact summary.
