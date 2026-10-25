@@ -14,6 +14,7 @@ status/history of an entry in the registry. Reverting is done by hand from the e
     python3 ops/change_review.py record             # weekdays after the close (launchd 16:20)
     python3 ops/change_review.py review [--email] [--json] [--force-email]
     python3 ops/change_review.py list
+    python3 ops/change_review.py snapshot           # interim readings -> change_metrics/latest.json (dashboards)
     python3 ops/change_review.py decide C11-ai-group-flag keep|revert|extend|retire --note "..."
 
 Measurement rules (the traps that bit earlier readings):
@@ -40,6 +41,7 @@ sys.path.insert(0, OPS)
 REGISTRY = os.path.join(OPS, "change_registry.json")
 METRICS = os.path.join(OPS, "change_metrics")
 DAILY = os.path.join(METRICS, "daily.jsonl")
+LATEST = os.path.join(METRICS, "latest.json")  # what /api/changes and the Five-Fund Board read
 PIN_FILE = os.path.join(REPO, ".day_baseline.json")
 TO = "ffx1060@gmail.com"
 TASK = {"ai": "ai-trading", "bold": "ai-trading-bold", "cruise": "ai-trading-cruise",
@@ -472,11 +474,30 @@ def render(rv):
     return subject, "\n".join(L)
 
 
+def write_latest(rv):
+    """The dashboards' copy: the review plus when it was computed. Atomic."""
+    os.makedirs(METRICS, exist_ok=True)
+    out = dict(rv, generated_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+    tmp = LATEST + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(out, f, default=str)
+    os.replace(tmp, LATEST)
+    return out
+
+
+def cmd_snapshot(_a):
+    """Interim readings for the dashboards: measure, write latest.json, print it as one JSON line.
+    No email, no report files - safe to run any time."""
+    out = write_latest(build_review(load_registry(), today_et()))
+    print(json.dumps(out, default=str))
+
+
 def cmd_review(a):
     os.makedirs(METRICS, exist_ok=True)
     reg = load_registry()
     today = today_et()
     rv = build_review(reg, today)
+    write_latest(rv)
     subject, body = render(rv)
     with open(os.path.join(METRICS, "review-%s.json" % today), "w") as f:
         json.dump(rv, f, indent=2, default=str)
@@ -540,13 +561,15 @@ def main():
     r.add_argument("--force-email", action="store_true")
     r.add_argument("--json", action="store_true")
     sub.add_parser("list")
+    sub.add_parser("snapshot")
     d = sub.add_parser("decide")
     d.add_argument("id")
     d.add_argument("decision", choices=["keep", "revert", "extend", "retire"])
     d.add_argument("--note")
     d.add_argument("--weeks", type=int, default=2)
     a = ap.parse_args()
-    {"record": cmd_record, "review": cmd_review, "list": cmd_list, "decide": cmd_decide}[a.cmd](a)
+    {"record": cmd_record, "review": cmd_review, "list": cmd_list, "decide": cmd_decide,
+     "snapshot": cmd_snapshot}[a.cmd](a)
 
 
 if __name__ == "__main__":

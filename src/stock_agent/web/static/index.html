@@ -244,6 +244,28 @@
   .scblock { font-family: var(--mono); font-size: 12px; line-height: 1.6; color: var(--ink); white-space: pre; overflow-x: auto; margin-top: 12px; padding-bottom: 4px; }
   .scblock:empty { display: none; }
 
+  /* ------------------------------ changes under review ------------------------------ */
+  .chg { padding: 6px 0 4px; }
+  .chg .chhead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 20px 8px; }
+  .chg .chhead .eyebrow { text-transform: none; letter-spacing: 0.02em; font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); }
+  .chg .tw { overflow-x: auto; }
+  .chg table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .chg th { font-family: var(--mono); font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-4); font-weight: 500; text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line-3); white-space: nowrap; }
+  .chg td { padding: 9px 12px; border-bottom: 1px solid var(--line-2); vertical-align: top; color: var(--ink); }
+  .chg td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); }
+  .chg td.what { min-width: 260px; }
+  .chg .cid { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--ink-4); margin-top: 2px; }
+  .chg .det { display: block; font-size: 11.5px; color: var(--ink-3); margin-top: 3px; }
+  .chg tr.grp td { font-family: var(--mono); font-size: 10px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-3); background: var(--panel-2); padding: 7px 12px; }
+  .chg .vd { display: inline-block; font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.06em; padding: 2px 7px; border-radius: 3px; border: 1px solid var(--line-3); color: var(--ink-2); white-space: nowrap; }
+  .chg .vd.good { color: var(--up); border-color: var(--up-dim); }
+  .chg .vd.bad { color: var(--down); border-color: var(--down-dim); }
+  .chg .vd.warn { color: var(--gold); border-color: var(--line-3); }
+  .chg .vd.interim { opacity: 0.75; }
+  .chg .note { padding: 10px 20px 14px; font-size: 11.5px; color: var(--ink-3); }
+  .chg .sclink { font-size: 11.5px; white-space: nowrap; }
+  .chg .sclink.busy { color: var(--ink-4); pointer-events: none; }
+
   /* ------------------------------ tables ------------------------------ */
   .sa-table { display: grid; grid-template-columns: 232px 62px 108px 108px 128px 104px minmax(0, 1fr); align-items: center; }
   .thead {
@@ -690,6 +712,23 @@
         </div>
         <pre id="scBlock" class="scblock"></pre>
         <div class="empty" id="scEmpty">Loading&hellip;</div>
+      </div>
+    </section>
+
+    <!-- ============================ changes under review ============================ -->
+    <section id="changes" class="rule" style="padding:48px 0 0;margin-top:48px">
+      <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+        <h2>Changes under review</h2>
+        <span class="h2sub">every approved change to the funds, judged against the keep / undo lines set before it went live &middot; all funds</span>
+      </div>
+      <div class="card chg" style="margin-top:22px">
+        <div class="chhead">
+          <span class="eyebrow" id="chMeta">&mdash;</span>
+          <a href="#changes" id="chRefresh" class="sclink" title="Re-measure now (bypasses the 30-minute server cache; takes about 15 seconds)">re-measure &#8635;</a>
+        </div>
+        <div class="tw"><table id="chTbl"></table></div>
+        <div class="empty" id="chEmpty">Loading&hellip;</div>
+        <div class="note">Rules are judged on the trades they touch versus SPY, never on fund P/L; fixes on their data check. A trade counts once its 10-session window has passed. Undoing anything waits for Ian.</div>
       </div>
     </section>
 
@@ -2170,6 +2209,66 @@ async function loadScorecard(refresh = false) {
 }
 $("scRefresh").addEventListener("click", e => { e.preventDefault(); loadScorecard(true); });
 
+/* ---------------- changes under review (ops/change_review.py via /api/changes) ---------------- */
+// Fleet-wide, not per fund. Lazy like the scorecard: a cold cache re-measures (~15 s).
+const CH_CLASS = { "KEEP": "good", "VERIFIED": "good", "REVERT?": "bad", "BROKEN": "bad", "INCONCLUSIVE": "warn" };
+const CH_WORD = { "KEEP": "keep", "VERIFIED": "verified", "REVERT?": "undo?", "BROKEN": "broken", "INCONCLUSIVE": "inconclusive",
+                  "EXTEND": "needs more data", "JUDGE": "judge by hand", "NO DATA": "no data" };
+let chInflight = false;
+function chRow(it, interim) {
+  const tr = document.createElement("tr");
+  const td = (cls, text) => { const c = document.createElement("td"); if (cls) c.className = cls; if (text != null) c.textContent = text; return c; };
+  const v = td(""); const chip = document.createElement("span");
+  chip.className = "vd " + (CH_CLASS[it.verdict] || "") + (interim ? " interim" : "");
+  chip.textContent = (interim ? "reading: " : "") + (CH_WORD[it.verdict] || it.verdict);
+  chip.title = it.why || "";
+  v.append(chip);
+  const what = td("what"); what.append(document.createTextNode(it.title || it.id));
+  const id = document.createElement("span"); id.className = "cid"; id.textContent = it.id; what.append(id);
+  const first = (it.detail || [])[0];
+  if (it.error || first) { const d = document.createElement("span"); d.className = "det"; d.textContent = it.error ? "metric error: " + it.error : first; what.append(d); }
+  const eff = it.effect == null ? "—" : (it.effect > 0 ? "+" : "") + Number(it.effect).toFixed(2);
+  const reading = td("num", eff + (it.unit ? " " + it.unit : "") + " · n=" + (it.n ?? 0));
+  tr.append(v, what, td("num", (it.funds || []).join(", ")), td("num", it.effective || "—"), td("num", it.review_on || "—"), reading);
+  return tr;
+}
+async function loadChanges(refresh = false) {
+  if (chInflight) return;
+  chInflight = true;
+  const tbl = $("chTbl"), meta = $("chMeta"), empty = $("chEmpty"), link = $("chRefresh");
+  link.classList.add("busy");
+  meta.textContent = refresh ? "re-measuring every change…" : "loading…";
+  try {
+    const r = await fetch("/api/changes" + (refresh ? "?refresh=1" : ""));
+    if (!r.ok) {
+      const b = await r.json().catch(() => ({}));
+      tbl.replaceChildren(); empty.textContent = "Change review unavailable — " + (typeof b.detail === "string" ? b.detail : r.statusText);
+      empty.hidden = false; meta.textContent = "—"; return;
+    }
+    const d = await r.json();
+    const due = d.due || [], interim = d.interim || [];
+    const head = document.createElement("thead"), hr = document.createElement("tr");
+    for (const h of ["Verdict", "Change", "Funds", "Live since", "Review", "Reading"]) { const th = document.createElement("th"); th.textContent = h; hr.append(th); }
+    head.append(hr);
+    const body = document.createElement("tbody");
+    const grp = (label) => { const tr = document.createElement("tr"); tr.className = "grp"; const c = document.createElement("td"); c.colSpan = 6; c.textContent = label; tr.append(c); return tr; };
+    body.append(grp(due.length ? `Due for a decision · ${due.length}` : "Due for a decision · none this week"));
+    for (const it of due) body.append(chRow(it, false));
+    if (interim.length) body.append(grp(`Not due yet · ${interim.length} · readings so far, no verdict`));
+    for (const it of interim) body.append(chRow(it, true));
+    tbl.replaceChildren(head, body);
+    empty.hidden = true;
+    const gen = d.generated_at ? fmtDateTime(d.generated_at, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+    meta.textContent = `${due.length + interim.length} live changes` + (gen ? ` · measured ${gen}` : "") + (d.stale ? " · last saved reading (re-measure failed)" : "");
+  } catch (e) {
+    tbl.replaceChildren(); empty.textContent = "Change review unavailable — " + e.message; empty.hidden = false; meta.textContent = "—";
+  } finally {
+    chInflight = false;
+    link.classList.remove("busy");
+  }
+}
+$("chRefresh").addEventListener("click", e => { e.preventDefault(); loadChanges(true); });
+
 async function refreshAIStatus() {
   try {
     const s = await api("/api/ai/status");
@@ -2371,6 +2470,8 @@ window.addEventListener("resize", () => { drawPxChart(); drawEqChart(); });
   await Promise.all([refreshDetail(), loadChart(), refreshAITrades(), refreshJournal(), loadPerf(), refreshMarket(), refreshOrders()]);
   loadScorecard();                      // lazy, after the main panels (runs the ledger on a cold cache)
   setInterval(loadScorecard, 30 * 60_000); // picks up a fresh ledger once the server cache expires
+  loadChanges();                        // lazy, fleet-wide change review (re-measures on a cold cache)
+  setInterval(loadChanges, 30 * 60_000);
   setInterval(refreshDetail, 3_000);    // fallback polling — position P/L
   setInterval(loadChart, 60_000);       // full chart refresh (bars)
   setInterval(refreshAITrades, 60_000); // scheduled AI trades appear without reload
