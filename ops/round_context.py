@@ -58,6 +58,33 @@ EARLY_CLOSE = {
 }
 
 
+# 2026-11-05: a pre-market brief that never got posted (Nov 4: the 9:13 ET Rocket
+# run died mid-research) used to be unrecoverable - every later round read
+# TRADING ROUND and traded off a game plan that was never written. The trading
+# window now reports LATE BRIEF until the brief exists, so the next round writes
+# it before it trades.
+LATE_BRIEF = "LATE BRIEF (missed pre-market)"
+
+
+def round_type(minutes, brief_done, wrap_done, retro_done, close_min):
+    """Pure. The STEP 0 round-type decision, by ET minutes-since-midnight and
+    what has already posted today. close_min is 13:00 on an early-close day."""
+    retro_min = close_min + 30
+    if minutes < 9 * 60:
+        return "SKIP (before PREMARKET_WINDOW_ET)"
+    if minutes < 9 * 60 + 30:
+        return "PRE-MARKET BRIEF" if not brief_done else "SKIP (brief already posted)"
+    if minutes < close_min:
+        return "TRADING ROUND" if brief_done else LATE_BRIEF
+    if not wrap_done:
+        return "POST-CLOSE WRAP"
+    if minutes >= retro_min and not retro_done:
+        return "DAILY RETRO"
+    if minutes >= retro_min:
+        return "SKIP (retro already posted)"
+    return "SKIP (retro window not yet reached)"
+
+
 def et_day(iso):
     """ET calendar day of a UTC ISO timestamp (trade/journal rows)."""
     try:
@@ -230,24 +257,10 @@ def main():
 
     early = mmdd in EARLY_CLOSE.get(year, set())
     close_min = 13 * 60 if early else 16 * 60
-    retro_min = close_min + 30
     if early:
         w("GATE: EARLY CLOSE TODAY - the session ends 13:00 ET. Do not trade after it; "
           "the wrap is due from 13:00 and the retro from 13:30.")
-    if minutes < 9 * 60:
-        rtype = "SKIP (before PREMARKET_WINDOW_ET)"
-    elif minutes < 9 * 60 + 30:
-        rtype = "PRE-MARKET BRIEF" if not brief_done else "SKIP (brief already posted)"
-    elif minutes < close_min:
-        rtype = "TRADING ROUND"
-    elif not wrap_done:
-        rtype = "POST-CLOSE WRAP"
-    elif minutes >= retro_min and not retro_done:
-        rtype = "DAILY RETRO"
-    elif minutes >= retro_min:
-        rtype = "SKIP (retro already posted)"
-    else:
-        rtype = "SKIP (retro window not yet reached)"
+    rtype = round_type(minutes, brief_done, wrap_done, retro_done, close_min)
     w("GATE: ROUND TYPE = %s%s" % (rtype, "  [TEST MODE - market is actually closed]" if closed else ""))
     w("POSTED TODAY: brief=%s wrap=%s retro=%s" % (brief_done, wrap_done, retro_done))
     w("TODAYS ENTRY TITLES: %s" % titles_today)
@@ -405,7 +418,7 @@ def main():
             w("GROUPS: unavailable (%s)" % str(e)[:60])
 
     # ---- PROFIT PROTECTION (brief + wrap; dormant unless --profit-protect is a date; 2026-10-18)
-    if a.profit_protect and a.profit_protect.lower() != "off" and rtype in ("PRE-MARKET BRIEF", "POST-CLOSE WRAP"):
+    if a.profit_protect and a.profit_protect.lower() != "off" and rtype in ("PRE-MARKET BRIEF", LATE_BRIEF, "POST-CLOSE WRAP"):
         w("")
         try:
             import profit_protect
@@ -413,10 +426,10 @@ def main():
                 w(line)
         except Exception as e:
             w("PROFIT PROTECTION: unavailable (%s) - carry the protection lines from the registry this round" % str(e)[:80])
-    # ---- ARK disclosures (pre-market brief only; 2026-10-16) -------------
+    # ---- ARK disclosures (pre-market or late brief; 2026-10-16) ----------
     # ARK publishes its own trades daily; the briefs used to hunt for them through
     # paywalled trackers. One call here, held names flagged, so STEP 2.5 never searches.
-    if rtype == "PRE-MARKET BRIEF":
+    if rtype in ("PRE-MARKET BRIEF", LATE_BRIEF):
         w("")
         try:
             import ark_trades
