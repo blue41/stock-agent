@@ -13,18 +13,58 @@ payload.json:
 email-ja goes out on trade notifications only (see ja_skip_reason); on a
 brief, wrap or retro it prints SKIPPED and is never a fallback channel.
 
-Replaces the old per-channel sequence (two Mail AppleScripts + a curl), and
-DELETES the payload file when done so a stale copy is never picked up by a
-later round - see the ai-fund-notify-dedupe note.
+With webhook_zh.batch.enabled in notify_config.json, the Chinese channel is
+BATCHED: a brief is spooled into the day's "pre" slot and a wrap or retro into
+"post" (ops/.notify_spool/<YYYY-MM-DD ET>/<slot>/<fund>.<kind>.zh.txt), and
+ops/notify_flush.py later sends the whole slot as ONE push. Trades are never
+batched. An item that arrives after its slot was flushed is sent on its own
+rather than dropped. Without the batch block, every kind pushes immediately,
+exactly as before.
+
+EMAIL IS NO LONGER SENT BY THIS SCRIPT (2026-11-04, Ian). Mail.app is gone:
+osascript is never called. Each composed email (to, subject, body) is printed
+back to the calling session inside a GMAIL SEND REQUIRED block, and the session
+delivers it with the Gmail connector's send_message, then reports the outcome:
+
+    python3 ops/notify.py record-send <email_id> ok   --message-id <id>
+    python3 ops/notify.py record-send <email_id> fail --error "<why>"
+
+Both the hand-off and the session's result land in ops/notify_results.jsonl, so
+delivery is still auditable from one file. The payload file is DELETED when done
+(the printed block carries everything the session needs) so a stale copy is
+never picked up by a later round - see the ai-fund-notify-dedupe note.
+
+EMAIL TRANSPORT (notify_config.json "email_transport", env
+NOTIFY_EMAIL_TRANSPORT wins; 2026-11-05, Ian: "let's get the in app bot
+capability to also send email"):
+
+  "session"  DEFAULT, and what every Claude desktop round uses. Exactly the
+             behaviour above: compose, print the GMAIL SEND REQUIRED block,
+             and let the session's Gmail connector do the sending.
+  "gog"      Send each composed email immediately with `gog gmail send`
+             (/opt/homebrew/bin/gog, else PATH). For the HEADLESS callers -
+             the in-app trader in src/stock_agent/web/app.py:_notify_round has
+             no Claude session and therefore no connector, so on the session
+             transport its hand-off emails were composed and never sent. The
+             server forces NOTIFY_EMAIL_TRANSPORT=gog for its own subprocess
+             only; a desktop session running notify.py by hand stays on the
+             config value (session unless Ian changes it).
+
+On the gog transport nothing is handed back: _PENDING_EMAILS is flushed and
+cleared, so the GMAIL SEND REQUIRED block is absent and no session can
+double-send. Each gog outcome is appended to notify_results.jsonl in the same
+shape record-send writes, with transport "gog_cli". A gog failure is recorded
+as outcome "fail" and never raises - the LINE/webhook path is untouched.
 
 Chinese channel (LINE via ngrok) self-heals and self-reports:
   - If the ngrok tunnel rotated (ERR_NGROK_3200), it looks up the CURRENT
     public URL from the ngrok agent's local API, re-points notify_config.json
     at it, and retries once - no human involved.
   - If delivery still fails (bot down = ERR_NGROK_8012, or anything else),
-    it sends a deduplicated alert email (one per distinct fault per hour) to
-    alert_email with the plain-English diagnosis and fix command. The alert
-    is best-effort: if it fails, it fails quietly and never blocks the round.
+    it COMPOSES a deduplicated alert email (one per distinct fault per hour)
+    to alert_email with the plain-English diagnosis and fix command, and hands
+    it to the session in the same GMAIL SEND REQUIRED block. Best-effort as
+    before: it never raises and never blocks the round.
 
 --selftest exercises the whole path (auth, transport, resync-and-retry)
 without ever delivering a real LINE message: it POSTs a payload with no
@@ -32,7 +72,7 @@ without ever delivering a real LINE message: it POSTs a payload with no
 required" AFTER validating the API key - identical to the safe manual probe
 (`curl -X POST .../send` with body `{}`). See NGROK_RUNBOOK.md.
 """
-import json, os, re, subprocess, sys, time, urllib.error, urllib.request
+import json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from datetime import datetime
 
 OPS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -56,7 +96,38 @@ WEBHOOK_KEY = _WH.get("api_key", "")
 WEBHOOK_ON = _WH.get("enabled", True)
 
 FUND_LABEL = {"ai": "AI Fund", "steady": "Steady AI Fund", "cruise": "Cruise AI Fund",
-              "bold": "Bold AI Fund", "rocket": "Rocket AI Fund"}
+              "bold": "Bold AI Fund", "rocket": "Rocket AI Fund",
+              "agentic": "Agentic AI Native Fund"}
+
+# --- email transport: session hand-off (default) or gog CLI ---------------
+SESSION_TRANSPORT = "gmail_connector_send_message"
+GOG_TRANSPORT = "gog_cli"
+_GOG_PREFERRED = "/opt/homebrew/bin/gog"
+# A hung gog must not eat the caller's whole budget: web.app allows notify.py
+# 300s in total, and the LINE path can legitimately use minutes of that.
+_GOG_TIMEOUT = 120.0
+
+
+def email_transport():
+    """"session" (default) or "gog". The env var wins over notify_config.json so
+    the in-app server can force gog for its own subprocess without changing what
+    a Claude desktop session gets. Read per call, never cached at import."""
+    t = os.environ.get("NOTIFY_EMAIL_TRANSPORT") or _CFG.get("email_transport") or "session"
+    return str(t).strip().lower() or "session"
+
+
+def gog_bin():
+    """The gog executable, or None. Homebrew's path first (that is the install
+    Ian verified), then whatever PATH offers."""
+    if os.path.exists(_GOG_PREFERRED) and os.access(_GOG_PREFERRED, os.X_OK):
+        return _GOG_PREFERRED
+    return shutil.which("gog")
+
+
+def gog_from_account():
+    """The Gmail account gog sends AS (-a). Explicit email_from if configured,
+    else the English recipient - the funds mail themselves."""
+    return _CFG.get("email_from") or RECIPIENT_EN
 
 _ALERT_SUBJECTS = {
     "3200": "AI fund: Chinese notification NOT delivered — ngrok tunnel offline",
@@ -67,35 +138,50 @@ _ALERT_SUBJECTS = {
 _DEFAULT_ALERT_SUBJECT = "AI fund: Chinese notification NOT delivered — transport fault"
 
 
-def as_str(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+# --- composed email: handed back to the session, never sent from here ------
+# 2026-11-04 Ian: Mail.app is dropped. Nothing here talks to osascript. An email
+# is COMPOSED here and printed for the session to send with the Gmail connector's
+# send_message; _record writes the hand-off, and `record-send` writes what the
+# connector actually did. Two lines per email in notify_results.jsonl, so a
+# silent non-delivery is visible in the same place it always was.
+_PENDING_EMAILS = []          # [{"id", "channel", "to", "subject", "body"}]
 
 
-MAIL_PROBE_SECS = 12      # how long Mail gets to answer "are you alive"
-MAIL_SEND_SECS = 45       # how long one hand-off to Mail may take
-MAIL_CONFIRM_SECS = 75    # how long we wait for messages to LEAVE the outbox
+def _email_id(fund_key, kind, code):
+    return "%s.%s.%s.%s" % (fund_key or "_", kind or "_", code,
+                            datetime.now().strftime("%Y%m%dT%H%M%S"))
 
 
-def _osa(script, timeout):
-    """Run AppleScript; never raise. Returns (ok, stdout_or_error)."""
-    try:
-        r = subprocess.run(["osascript", "-"], input=script, capture_output=True,
-                           text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, "Mail did not respond within %ds" % timeout
-    except Exception as e:
-        return False, "%s: %s" % (type(e).__name__, e)
-    if r.returncode != 0:
-        return False, (r.stderr or "").strip()[:200]
-    return True, (r.stdout or "").strip()
+def compose_email(to, subject, body, channel, fund_key=None, kind=None, code=None):
+    """Queue one email for the session to send. Returns (email_id, status_line).
+    Never delivers anything itself."""
+    if not to:
+        return None, "SKIPPED (no recipient configured)"
+    eid = _email_id(fund_key, kind, code or channel)
+    _PENDING_EMAILS.append({"id": eid, "channel": channel, "to": to,
+                            "subject": subject or "", "body": body or ""})
+    return eid, ("HANDED TO SESSION for Gmail send_message (id %s, subject %d chars, "
+                 "body %d chars)" % (eid, len(subject or ""), len(body or "")))
 
 
-def mail_alive():
-    """Mail.app hung on 2026-09-22/23 (AppleEvent timed out) and every round
-    that called it blocked for minutes, then improvised. Ask first, briefly."""
-    ok, out = _osa('with timeout of %d seconds\n tell application "Mail" to get name\nend timeout\n'
-                   % MAIL_PROBE_SECS, MAIL_PROBE_SECS + 5)
-    return ok, out
+def pending_email_block():
+    """The marked block the session reads. One JSON object per email, each on a
+    single line after its GMAIL_EMAIL marker so it survives log wrapping."""
+    if not _PENDING_EMAILS:
+        return []
+    lines = ["===== GMAIL SEND REQUIRED (%d email(s)) =====" % len(_PENDING_EMAILS)]
+    for e in _PENDING_EMAILS:
+        lines.append("GMAIL_EMAIL " + json.dumps(e, ensure_ascii=False))
+    lines += [
+        "===== END GMAIL SEND REQUIRED =====",
+        "Send EACH of the above with the Gmail connector send_message (NOT create_draft),",
+        "using its exact to/subject/body, then record each outcome:",
+        "  python3 %s record-send <id> ok --message-id <gmail message id>" % __file__,
+        "  python3 %s record-send <id> fail --error \"<why>\"" % __file__,
+        "If send_message fails, record it as fail, log FAILED in the round report, and",
+        "CONTINUE - never retry notify.py and never improvise another transport.",
+    ]
+    return lines
 
 
 # 2026-10-15 Ian: the Japanese recipient gets trade (buy/sell) notifications only -
@@ -130,61 +216,6 @@ def ja_skip_reason(p):
     if not (p.get("body_ja") or "").strip():
         return "no Japanese body in the payload"
     return None
-
-
-def send_mail(to, subject, body, mode="send"):
-    """Hand one message to Mail. Returns 'handed' / 'drafted' / 'FAILED: ...'.
-    'handed' is NOT delivery - confirm_left_outbox() decides that."""
-    if mode == "dry":
-        return "DRY RUN (subject %d chars, body %d chars)" % (len(subject), len(body))
-    tail = "  send m\n" if mode == "send" else "  -- draft only, not sent\n"
-    script = (
-        'with timeout of %d seconds\n'
-        'tell application "Mail"\n'
-        '  set m to make new outgoing message with properties '
-        '{subject:%s, content:%s, visible:false}\n'
-        '  tell m to make new to recipient at end of to recipients '
-        'with properties {address:%s}\n'
-        '%s'
-        'end tell\n'
-        'end timeout\n' % (MAIL_SEND_SECS, as_str(subject), as_str(body), as_str(to), tail)
-    )
-    ok, out = _osa(script, MAIL_SEND_SECS + 10)
-    if not ok:
-        return "FAILED: " + out
-    return "handed" if mode == "send" else "drafted"
-
-
-def outbox_subjects():
-    ok, out = _osa('with timeout of 15 seconds\n tell application "Mail"\n'
-                   '  set AppleScript\'s text item delimiters to "\\n"\n'
-                   '  return (subject of messages of mailbox "Outbox") as text\n'
-                   ' end tell\nend timeout\n', 25)
-    if not ok:
-        return None
-    return [x for x in out.split("\n") if x.strip()]
-
-
-def confirm_left_outbox(subjects):
-    """Poll until none of `subjects` is still sitting in Mail's Outbox.
-    Returns the list of subjects that never left (empty = all delivered)."""
-    pending = [x for x in subjects if x]
-    deadline = time.time() + MAIL_CONFIRM_SECS
-    while pending and time.time() < deadline:
-        time.sleep(5)
-        box = outbox_subjects()
-        if box is None:
-            continue
-        pending = [x for x in pending if x in box]
-    return pending
-
-
-def pull_from_outbox(subject):
-    """Remove a stuck message so a fallback send cannot become a duplicate
-    when Mail recovers later."""
-    _osa('with timeout of 20 seconds\n tell application "Mail"\n'
-         '  delete (every message of mailbox "Outbox" whose subject is %s)\n'
-         ' end tell\nend timeout\n' % as_str(subject), 30)
 
 
 # --- ngrok URL auto-sync -------------------------------------------------
@@ -257,8 +288,14 @@ def _save_alert_state(state):
 
 def maybe_send_alert(fault, diagnosis, fund_label):
     """Best-effort, deduplicated (one per distinct fault per hour) alert
-    email. Never raises and never blocks the round - if this fails, the
-    trading round must proceed regardless."""
+    email. COMPOSES it for the session's Gmail send_message - nothing is
+    delivered from here. Never raises and never blocks the round.
+
+    Dedup is recorded when the alert is QUEUED, not when Gmail confirms it:
+    handing the payload back always succeeds, so there is no transport hiccup
+    left to keep the loud channel quiet for an hour (that was the Mail.app
+    failure mode). A queued alert the session fails to send is recorded as
+    FAILED by `record-send` and visible in notify_results.jsonl."""
     try:
         key = fault or "unknown"
         state = _load_alert_state()
@@ -269,10 +306,9 @@ def maybe_send_alert(fault, diagnosis, fund_label):
         subject = _ALERT_SUBJECTS.get(fault, _DEFAULT_ALERT_SUBJECT)
         body = ("Fund: %s\nTime: %s\n\n%s\n" %
                 (fund_label, datetime.now().isoformat(timespec="seconds"), diagnosis))
-        result = send_mail(ALERT_RECIPIENT, subject, body, mode="send")
-        if not result.startswith("FAILED"):
-            # Only dedup on an actual send - a Mail hiccup shouldn't buy an hour of
-            # silence on the one channel meant to be LOUD when something breaks.
+        eid, result = compose_email(ALERT_RECIPIENT, subject, body, "alert-email",
+                                    fund_key="_alert", kind=key, code="alert")
+        if eid:
             state[key] = now
             _save_alert_state(state)
         return "alert email (%s): %s" % (ALERT_RECIPIENT, result)
@@ -282,14 +318,29 @@ def maybe_send_alert(fault, diagnosis, fund_label):
 
 # --- transport: attempt, diagnose, retry-after-resync ---------------------
 
+def _body_line_status(body):
+    """LINE's own HTTP status as reported in the bot's response body, or None."""
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return None
+    if isinstance(parsed, dict) and parsed.get("lineStatus") is not None:
+        return str(parsed["lineStatus"])
+    return None
+
+
 def _attempt(url, key, payload):
     """POST payload to url. Returns (ok, info, body) where info is the
     success string on ok, or str(exception) on failure; body is the raw
     HTTP response body on failure (used to find the ngrok error code)."""
     data = json.dumps(payload).encode()
     # 2026-10-16: transient faults get a short backoff. 502/503/504 are the tunnel or the
-    # bot restarting; 429 is retried UNLESS the body carries LINE's own monthly-quota text,
-    # which no retry can fix. Three attempts at most so a round never stalls on notify.
+    # bot restarting. Three attempts at most so a round never stalls on notify.
+    # 2026-11-03: a 429 is NEVER retried. It is either LINE's monthly quota (no retry can
+    # fix it) or its rate limit (a retry 2s later makes it worse), and each attempt costs
+    # an API call out of the same 200/month. It reaches us two ways: as the HTTP status,
+    # now that the bot passes LINE's own through, or - from a bot that still answers 502
+    # for every push failure - only as lineStatus in the body.
     delays = (2, 5, 10)
     for i in range(len(delays)):
         req = urllib.request.Request(url, data=data, method="POST")
@@ -306,7 +357,9 @@ def _attempt(url, key, payload):
             except Exception:
                 pass
             code = getattr(e, "code", None)
-            transient = code in (502, 503, 504) or (code == 429 and "monthly limit" not in body.lower())
+            final = (code == 429 or _body_line_status(body) == "429"
+                     or "monthly limit" in body.lower())
+            transient = not final and code in (502, 503, 504)
             if transient and i < len(delays) - 1:
                 time.sleep(delays[i])
                 continue
@@ -314,53 +367,148 @@ def _attempt(url, key, payload):
             return False, str(e)[:120] + note, body
 
 
-# --- Mail hand-off lock (2026-10-16) ------------------------------------------
-# Four funds post their wrap at the same minute; concurrent AppleScript hand-offs to Mail
-# were the suspected cause of the lost-output / stuck-outbox cases. One sender at a time.
-_MAIL_LOCK_PATH = os.path.join(OPS_DIR, ".notify_mail.lock")
-_MAIL_LOCK_WAIT = 90
-
-
-def _acquire_mail_lock():
-    """Returns (fd, note). Never blocks longer than _MAIL_LOCK_WAIT; on timeout the send
-    goes ahead unlocked and the note says so, because a missed email is worse than a race."""
-    import fcntl
-    fd = open(_MAIL_LOCK_PATH, "a+")
-    deadline = time.time() + _MAIL_LOCK_WAIT
-    waited = 0
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd, ("mail lock acquired after %ds" % waited if waited else "")
-        except OSError:
-            if time.time() > deadline:
-                return fd, "mail lock NOT acquired within %ds - sending anyway" % _MAIL_LOCK_WAIT
-            time.sleep(2)
-            waited += 2
-
-
-def _release_mail_lock(fd):
-    import fcntl
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        fd.close()
-    except Exception:
-        pass
-
-
 _RESULTS_PATH = os.path.join(OPS_DIR, "notify_results.jsonl")
 
 
-def _record(key, label, mode, p, results):
-    """One JSON line per notify call, so delivery can be verified when stdout is lost."""
+def _record(key, label, mode, p, results, emails=None):
+    """One JSON line per notify call, so delivery can be verified when stdout is
+    lost. `emails` lists every email handed to the session this call (id, channel,
+    to, subject) - `record-send` later appends one line per outcome, keyed by id."""
     try:
         rec = {"ts": datetime.now().isoformat(timespec="seconds"), "fund": key, "label": label,
                "mode": mode, "kind": payload_kind(p), "subject_en": (p.get("subject_en") or "")[:120],
                "results": results}
+        if emails is not None:
+            rec["emails"] = emails
         with open(_RESULTS_PATH, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + chr(10))
     except Exception as e:
         results.append("WARNING: could not write notify_results.jsonl (%s)" % e)
+
+
+def _append_result(rec):
+    """One JSON line onto notify_results.jsonl. Raises so callers can report."""
+    with open(_RESULTS_PATH, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + chr(10))
+
+
+def _send_record(email_id, outcome, transport, message_id=None, error=None):
+    """The one send-outcome shape, written by both transports: `record-send` for
+    the session's Gmail connector, and the gog flush for its own CLI sends."""
+    ok = str(outcome).lower() in ("ok", "sent", "success", "true")
+    rec = {"ts": datetime.now().isoformat(timespec="seconds"), "event": "gmail_send",
+           "email_id": email_id, "outcome": "ok" if ok else "fail",
+           "transport": transport}
+    if message_id:
+        rec["message_id"] = message_id
+    if error:
+        rec["error"] = str(error)[:500]
+    return rec
+
+
+def record_send(email_id, outcome, message_id=None, error=None):
+    """Append the Gmail connector's outcome for one handed-off email. A new line,
+    never a rewrite of the hand-off line - notify_results.jsonl is append-only."""
+    rec = _send_record(email_id, outcome, SESSION_TRANSPORT, message_id, error)
+    try:
+        _append_result(rec)
+    except Exception as e:
+        print("RECORD FAILED: could not write %s (%s)" % (_RESULTS_PATH, e))
+        return 1
+    print("recorded: %s %s%s" % (email_id, rec["outcome"],
+                                 (" (" + message_id + ")") if message_id else ""))
+    return 0
+
+
+# --- gog transport: send now, for callers with no Claude session -----------
+
+def _gog_message_id(stdout):
+    """A Gmail message id out of `gog -j` output, or None. Best-effort by design:
+    the id is provenance, never the success signal - gog's exit code is that. The
+    JSON shape is not pinned down here, so any id-ish string found anywhere in it
+    counts and an unparseable stdout simply omits the field."""
+    try:
+        data = json.loads(stdout or "")
+    except Exception:
+        return None
+    queue = [data]
+    while queue:
+        node = queue.pop(0)
+        if isinstance(node, dict):
+            for k in ("id", "messageId", "message_id"):
+                v = node.get(k)
+                if isinstance(v, str) and v:
+                    return v
+            queue.extend(node.values())
+        elif isinstance(node, list):
+            queue.extend(node)
+    return None
+
+
+def send_via_gog(email):
+    """Deliver ONE composed email with `gog gmail send`. Returns (ok, status_line,
+    record) where record is the notify_results.jsonl line for the attempt. Never
+    raises: a transport fault is an outcome, not an exception, exactly as the
+    session transport's `record-send ... fail` is.
+
+    The body goes through --body-file rather than --body: round bodies run to
+    thousands of characters and carry newlines, and an argv-sized body is the
+    kind of thing that works until the first long retro."""
+    binary = gog_bin()
+    if not binary:
+        err = "gog not found (looked at %s and on PATH)" % _GOG_PREFERRED
+        return False, "FAILED via gog: " + err, _send_record(
+            email["id"], "fail", GOG_TRANSPORT, error=err)
+
+    sender = gog_from_account()
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", prefix="notify-gog-", suffix=".txt",
+                                         delete=False, encoding="utf-8") as f:
+            f.write(email.get("body") or "")
+            path = f.name
+        cmd = [binary, "gmail", "send", "--no-input", "-j",
+               "--to", email["to"], "--subject", email.get("subject") or "",
+               "--body-file", path]
+        if sender:
+            cmd += ["-a", sender]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=_GOG_TIMEOUT)
+        if r.returncode == 0:
+            mid = _gog_message_id(r.stdout)
+            return True, ("SENT via gog gmail send%s" % ((" (message %s)" % mid) if mid else "")), \
+                _send_record(email["id"], "ok", GOG_TRANSPORT, message_id=mid)
+        err = (r.stderr or r.stdout or "").strip()[-400:] or ("gog exited %d" % r.returncode)
+        return False, "FAILED via gog (exit %d): %s" % (r.returncode, err), _send_record(
+            email["id"], "fail", GOG_TRANSPORT, error="exit %d: %s" % (r.returncode, err))
+    except Exception as e:
+        # A timeout, a missing binary that vanished between the check and the
+        # run, an unwritable tmp dir: recorded as a failure and the round goes on.
+        err = "%s: %s" % (type(e).__name__, e)
+        return False, "FAILED via gog: " + err, _send_record(
+            email["id"], "fail", GOG_TRANSPORT, error=err)
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+
+def flush_pending_emails(records):
+    """Send every composed email with gog and CLEAR the queue. Appends each
+    attempt's result line to `records` for the caller to write after the round's
+    own record, and returns one status line per email.
+
+    Clearing matters: with the queue drained, pending_email_block() prints
+    nothing, so a GMAIL SEND REQUIRED block can never appear alongside a gog
+    send and no session can deliver the same mail a second time."""
+    lines = []
+    for e in list(_PENDING_EMAILS):
+        ok, status, rec = send_via_gog(e)
+        records.append(rec)
+        lines.append("%s (%s): %s" % (e["channel"], e["to"], status))
+    del _PENDING_EMAILS[:]
+    return lines
 
 
 def _diagnose(raw, body, url, cfg_path):
@@ -440,8 +588,51 @@ def _diagnose(raw, body, url, cfg_path):
         "      Check the bot on port 3000, then the tunnel." % raw)
 
 
+# A LINE text message holds 5000 characters and one push carries at most 5 of
+# them. The bot splits an oversized "message" the same way (line-bot/lib/
+# bubbles.js) - this is here so the flush can report the split before sending,
+# and so a combined digest arrives as deliberate bubbles rather than whatever
+# the far side decides.
+LINE_MAX_BUBBLE_CHARS = 5000
+LINE_MAX_BUBBLES = 5
+TRUNCATION_NOTE = "\n…(truncated)"
+
+
+def split_bubbles(text, max_chars=LINE_MAX_BUBBLE_CHARS, max_bubbles=LINE_MAX_BUBBLES):
+    """Split text into bubbles on line boundaries. Only a single line longer
+    than max_chars is ever cut mid-line; past max_bubbles the content cannot be
+    delivered at all, so the last bubble says so instead of trailing off."""
+    bubbles = []
+    current = None                      # None = no bubble open; "" is an open, empty one
+    for line in str(text).split("\n"):
+        if len(line) > max_chars:
+            if current is not None:
+                bubbles.append(current)
+            pieces = [line[i:i + max_chars] for i in range(0, len(line), max_chars)]
+            bubbles.extend(pieces[:-1])
+            current = pieces[-1]
+            continue
+        candidate = line if current is None else current + "\n" + line
+        if len(candidate) <= max_chars:
+            current = candidate
+            continue
+        bubbles.append(current)
+        current = line
+    if current is not None:
+        bubbles.append(current)
+    bubbles = [b for b in bubbles if b != ""]       # LINE rejects an empty text message
+    if len(bubbles) > max_bubbles:
+        bubbles = bubbles[:max_bubbles]
+        bubbles[-1] = bubbles[-1][:max_chars - len(TRUNCATION_NOTE)] + TRUNCATION_NOTE
+    return bubbles
+
+
 def send_to_line(text, allow_resync=True):
     """Core send/resync/retry logic, shared by real sends and --selftest.
+
+    text is a single string, or a list of up to 5 strings - one bubble each,
+    delivered in ONE push (and one API call). A one-element list serialises as
+    today's {"message": ...} so the trade path and --selftest are unchanged.
 
     text=None sends a probe payload with no "message" key at all - the bot
     rejects it with 400 "message is required" after validating the API key,
@@ -451,8 +642,11 @@ def send_to_line(text, allow_resync=True):
     """
     global WEBHOOK_URL
     payload = {"target": "group"}
-    if text:
-        payload["message"] = text
+    parts = ([text] if text else []) if isinstance(text, str) else [p for p in (text or []) if p]
+    if len(parts) == 1:
+        payload["message"] = parts[0]
+    elif parts:
+        payload["messages"] = parts
 
     ok, raw, body = _attempt(WEBHOOK_URL, WEBHOOK_KEY, payload)
     if ok:
@@ -485,11 +679,107 @@ def send_webhook(text, mode="send", fund_label=""):
     return info + "\n      " + alert_result
 
 
+# --- batched slots: spool now, one push per slot later --------------------
+# Five funds x (brief + wrap + retro) is up to 15 LINE pushes a trading day
+# against a 200/month quota - exhausted on the 14th trading day in both
+# September and October. With webhook_zh.batch.enabled, those kinds are written
+# to a per-day, per-slot spool and ops/notify_flush.py sends ONE push per slot.
+# Nothing about email changes, and trade notices are never batched: they are the
+# one time-sensitive kind, and they measure ~1.2 pushes a day.
+_BATCH = _WH.get("batch") or {}
+SLOT_OF_KIND = {"brief": "pre", "wrap": "post", "retro": "post"}
+SLOTS = ("pre", "post")
+KIND_ORDER = {"brief": 0, "wrap": 0, "retro": 1}      # wrap before retro within a fund
+MARKET_TZ = "America/New_York"
+_DEFAULT_SPOOL_DIR = os.path.join(OPS_DIR, ".notify_spool")
+
+
+def batch_enabled():
+    return bool(_BATCH.get("enabled"))
+
+
+def spool_root():
+    """Where the slot spool lives. NOTIFY_SPOOL_DIR wins, so a test or a trial
+    run can point it at a temp dir; a relative config value is read from ops/."""
+    d = os.environ.get("NOTIFY_SPOOL_DIR") or _BATCH.get("spool_dir") or _DEFAULT_SPOOL_DIR
+    return d if os.path.isabs(d) else os.path.join(OPS_DIR, d)
+
+
+def market_date():
+    """Today on the funds' clock (US Eastern), not the display timezone: a slot
+    is a slot of a US trading day."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo(MARKET_TZ)).strftime("%Y-%m-%d")
+
+
+def slot_for_kind(kind):
+    return SLOT_OF_KIND.get(kind)
+
+
+def slot_dir(slot, date=None, root=None):
+    return os.path.join(root or spool_root(), date or market_date(), slot)
+
+
+def sent_marker(slot, date=None, root=None, lang="zh"):
+    """The flush claims this file before it sends; its existence means the slot
+    has been dealt with and must never be sent a second time."""
+    return os.path.join(slot_dir(slot, date, root), ".sent." + lang)
+
+
+def spool_path(fund_key, kind, slot=None, date=None, root=None, lang="zh"):
+    slot = slot or slot_for_kind(kind)
+    return os.path.join(slot_dir(slot, date, root), "%s.%s.%s.txt" % (fund_key, kind, lang))
+
+
+def spool_webhook(fund_key, text, kind, slot=None, date=None, root=None, lang="zh"):
+    """Write this fund's block for the slot - atomically, and to a path keyed by
+    kind, so a re-run of the same round rewrites its own file instead of adding
+    a second copy or clobbering the other kind in the slot."""
+    path = spool_path(fund_key, kind, slot, date, root, lang)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return "SPOOLED (%s slot, %d chars, %s)" % (slot or slot_for_kind(kind), len(text),
+                                                os.path.basename(path))
+
+
+def dispatch_webhook(fund_key, p, mode="send", fund_label=""):
+    """The Chinese channel for one payload: spooled into its slot, or pushed now
+    (a trade, an unbatched kind, or an item that arrived after its slot was
+    already flushed - late news is still news, so it goes on its own)."""
+    text = p.get("body_zh") or ""
+    kind = payload_kind(p)
+    # An unknown fund key is pushed, not spooled: the flush reads the fleet by
+    # FUND_LABEL, so a block filed under a name it does not know would never be
+    # picked up again.
+    batchable = batch_enabled() and text.strip() and fund_key in FUND_LABEL
+    slot = slot_for_kind(kind) if batchable else None
+    if slot is None:
+        return send_webhook(text, mode, fund_label)
+    if mode != "send":
+        return "DRY RUN (%d chars, would spool to %s)" % (len(text),
+                                                          spool_path(fund_key, kind, slot))
+    if not WEBHOOK_ON:
+        return "SKIPPED (disabled in notify_config.json)"
+    if os.path.exists(sent_marker(slot)):
+        return "LATE (%s slot already flushed) - sent on its own: %s" % (
+            slot, send_webhook(text, mode, fund_label))
+    try:
+        return spool_webhook(fund_key, text, kind, slot)
+    except Exception as e:
+        # A spool fault must not lose a notification: push it instead.
+        return "SPOOL FAILED (%s) - sent directly: %s" % (e, send_webhook(text, mode, fund_label))
+
+
 # --- selftest --------------------------------------------------------------
 
 def selftest():
-    print("NOTIFY SELFTEST - no message will be delivered to the LINE group")
+    print("NOTIFY SELFTEST - no message will be delivered to the LINE group, and no "
+          "email will be sent on either transport")
     print("  config: %s" % _CFG_PATH)
+    print("  email transport: %s" % email_transport())
     print("  url:    %s" % WEBHOOK_URL)
     ok, info, fault = send_to_line(None, allow_resync=True)
     print("  " + info.replace("\n", "\n  "))
@@ -501,6 +791,18 @@ def selftest():
         return 1
     alert_result = maybe_send_alert(fault, info, "selftest probe")
     print("  " + alert_result)
+    # --selftest never delivers mail on either transport. On "session" the block
+    # below is a hand-off the human reads and decides about; on "gog" a send
+    # would be immediate and real, so the alert is described and dropped.
+    if email_transport() == "gog":
+        print("  email transport is gog: %d alert email(s) COMPOSED AND NOT SENT "
+              "(--selftest never delivers mail; gog: %s)"
+              % (len(_PENDING_EMAILS), gog_bin() or "NOT FOUND"))
+        for e in _PENDING_EMAILS:
+            print("    would send to %s: %s" % (e["to"], e["subject"]))
+        del _PENDING_EMAILS[:]
+    for line in pending_email_block():
+        print(line)
     print("RESULT: FAIL - transport fault (%s); see diagnosis above" % fault)
     return 1
 
@@ -509,12 +811,26 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         sys.exit(selftest())
 
+    # The session reports what the Gmail connector did with a handed-off email.
+    # Checked before the arg-count gate so it is reachable with its own flags.
+    if len(sys.argv) >= 2 and sys.argv[1] == "record-send":
+        import argparse
+        ap = argparse.ArgumentParser(prog="notify.py record-send")
+        ap.add_argument("email_id")
+        ap.add_argument("outcome", choices=["ok", "fail"])
+        ap.add_argument("--message-id", dest="message_id")
+        ap.add_argument("--error")
+        a = ap.parse_args(sys.argv[2:])
+        sys.exit(record_send(a.email_id, a.outcome, a.message_id, a.error))
+
     if len(sys.argv) != 3:
-        print("usage: NOTIFY_MODE=send|draft|dry notify.py <fund_key> <payload.json>")
+        print("usage: NOTIFY_MODE=send|dry notify.py <fund_key> <payload.json>")
+        print("       notify.py record-send <email_id> ok|fail "
+              "[--message-id ID] [--error WHY]")
         print("       notify.py --selftest")
         sys.exit(2)
     key, path = sys.argv[1], sys.argv[2]
-    mode = os.environ.get("NOTIFY_MODE", "send")   # send | draft | dry
+    mode = os.environ.get("NOTIFY_MODE", "send")   # send | dry
     label = FUND_LABEL.get(key, key)
     try:
         p = json.load(open(path))
@@ -522,74 +838,63 @@ def main():
         print("NOTIFY FAILED: cannot read payload: %s" % e)
         sys.exit(1)
 
+    kind = payload_kind(p)
     results = []
-    fallback = []   # channels the round must re-send via the Gmail connector
     mails = [("email-en", "en", RECIPIENT_EN, p.get("subject_en") or label, p.get("body_en") or "")]
     ja_skip = ja_skip_reason(p)
     if ja_skip:
-        # Skipped up front so ja can never land in the fallback list.
         results.append("email-ja (%s): SKIPPED (%s)" % (RECIPIENT_JA, ja_skip))
     else:
         mails.append(("email-ja", "ja", RECIPIENT_JA, p.get("subject_ja") or label, p.get("body_ja") or ""))
-    _lock_fd, _lock_note = (None, "") if mode == "dry" else _acquire_mail_lock()
-    if _lock_note:
-        results.append("mail: " + _lock_note)
-    alive, why = (True, "") if mode == "dry" else mail_alive()
-    handed = []
-    for tag, code, to, subj, body in mails:
-        if not alive:
-            results.append("%s (%s): NOT SENT - Mail.app is not responding (%s)" % (tag, to, why))
-            fallback.append(code)
-            continue
-        r = send_mail(to, subj, body, mode)
-        if r == "handed":
-            handed.append((tag, code, to, subj))
-        else:
-            results.append("%s (%s): %s" % (tag, to, r))
-            if r.startswith("FAILED"):
-                fallback.append(code)
-    if handed:
-        stuck = confirm_left_outbox([h[3] for h in handed])
-        for tag, code, to, subj in handed:
-            if subj in stuck:
-                pull_from_outbox(subj)
-                results.append("%s (%s): NOT SENT - still in Mail's outbox after %ds; "
-                               "pulled from the outbox so a fallback cannot duplicate it"
-                               % (tag, to, MAIL_CONFIRM_SECS))
-                fallback.append(code)
-            else:
-                results.append("%s (%s): sent (confirmed: left Mail's outbox)" % (tag, to))
-    if _lock_fd is not None:
-        _release_mail_lock(_lock_fd)
-    if fallback:
-        results.append("EMAIL FALLBACK NEEDED: %s - send these with the Gmail connector "
-                       "send_message (NOT create_draft), using %s from the payload"
-                       % (",".join(fallback),
-                          " and ".join("subject_%s/body_%s" % (c, c) for c in fallback)))
-    results.append("webhook-zh: %s" % send_webhook(p.get("body_zh") or "", mode, label))
 
-    if mode == "dry":
+    # Email is composed, logged and handed back - never sent from here.
+    for tag, code, to, subj, body in mails:
+        if mode != "send":
+            results.append("%s (%s): DRY RUN (subject %d chars, body %d chars)"
+                           % (tag, to, len(subj), len(body)))
+            continue
+        _eid, status = compose_email(to, subj, body, tag, fund_key=key, kind=kind, code=code)
+        results.append("%s (%s): %s" % (tag, to, status))
+
+    results.append("webhook-zh: %s" % dispatch_webhook(key, p, mode, label))
+
+    # Anything that is not an explicit "send" keeps the payload. The old "draft"
+    # mode is gone with Mail.app, and a typo'd NOTIFY_MODE must not delete a
+    # round's notification with nothing composed and nothing handed over.
+    if mode != "send":
         _record(key, label, mode, p, results)
-        print("NOTIFY DRY RUN for %s (payload kept):" % label)
+        print("NOTIFY DRY RUN for %s (payload kept, NOTIFY_MODE=%s):" % (label, mode))
         for r in results:
             print("  " + r)
         return
-    if fallback:
-        results.append("payload file KEPT at %s for the Gmail fallback - delete it after sending" % path)
-        _record(key, label, mode, p, results)
-        print("NOTIFY RESULTS for %s:" % label)
-        for r in results:
-            print("  " + r)
-        return
+
+    # Captured BEFORE a gog flush drains the queue, so the round's record still
+    # lists every email either transport dealt with.
+    emails = [{k: e[k] for k in ("id", "channel", "to", "subject")} for e in _PENDING_EMAILS]
+    # The gog transport sends here and now (no session to hand back to). Anything
+    # composed downstream of the webhook - including a LINE-fault alert email -
+    # is in the queue by this point, so it goes out too.
+    send_records = []
+    transport = email_transport()
+    if transport == "gog" and _PENDING_EMAILS:
+        results.extend(flush_pending_emails(send_records))
     try:
         os.remove(path)
-        results.append("payload file removed")
+        results.append("payload file removed (the round's email and LINE content is "
+                       "already composed; nothing later needs the payload)")
     except Exception as e:
         results.append("WARNING: could not remove payload %s (%s) - delete it so a later round does not reuse it" % (path, e))
-    _record(key, label, mode, p, results)
+    _record(key, label, mode, p, results, emails)
+    for rec in send_records:
+        try:
+            _append_result(rec)
+        except Exception as e:
+            results.append("WARNING: could not record a gog send outcome (%s)" % e)
     print("NOTIFY RESULTS for %s:" % label)
     for r in results:
         print("  " + r)
+    for line in pending_email_block():
+        print(line)
 
 
 if __name__ == "__main__":

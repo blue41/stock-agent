@@ -15,6 +15,13 @@ SCHED = glob.glob(os.path.expanduser("~/Documents/Documents*-*Mac/Claude/Schedul
 FUNDS = {"ai-trading": "ai", "ai-trading-steady": "steady", "ai-trading-cruise": "cruise",
          "ai-trading-bold": "bold", "ai-trading-rocket": "rocket"}
 
+# 2026-11-04: Mail.app was dropped and email moved to the Gmail connector in the
+# four ENABLED prompts only. ai-trading-steady has been disabled since 2026-08-31
+# and was deliberately left on the old Mail wording, so every transport check here
+# is scoped to GMAIL_FUNDS - steady shows n/a, not drift. If steady is ever
+# re-enabled it must be switched over FIRST: as written, it would try Mail.app.
+GMAIL_FUNDS = ["ai", "cruise", "bold", "rocket"]
+
 # (label, predicate(text, key) -> bool, applies_to)  applies_to: None = all funds
 CHECKS = [
     ("STEP 1 one-call context",      lambda t, k: "STEP 1 — ONE-CALL ROUND CONTEXT" in t, None),
@@ -30,8 +37,24 @@ CHECKS = [
     # and only when notify.py confirms Mail did not deliver.
     ("Gmail fallback sends, not drafts", lambda t, k: "Gmail connector send_message" in t
                                                   and "FALLBACK: Gmail connector create_draft" not in t, None),
-    ("fallback keyed to notify.py line", lambda t, k: "EMAIL FALLBACK NEEDED" in t, None),
+    # Mail-era fallback wording: gone from the enabled four, still in disabled steady.
+    ("fallback keyed to notify.py line", lambda t, k: "EMAIL FALLBACK NEEDED" in t, ["steady"]),
     ("no improvised probe emails",       lambda t, k: "never send test, probe or diagnostic emails" in t, None),
+    # 2026-11-04 Ian: email transport is the Gmail connector; Mail.app is gone.
+    ("email transport is Gmail (Nov 4)", lambda t, k: "TRANSPORT: Gmail connector send_message" in t,
+                                          GMAIL_FUNDS),
+    ("  ...no Mail.app transport left",  lambda t, k: "Mac Mail app via AppleScript" not in t,
+                                          GMAIL_FUNDS),
+    ("  ...reads the hand-off block",    lambda t, k: "===== GMAIL SEND REQUIRED" in t
+                                                  and "GMAIL_EMAIL {json}" in t, GMAIL_FUNDS),
+    ("  ...records the send outcome",    lambda t, k: "notify.py record-send <id> ok --message-id" in t
+                                                  and 'record-send <id> fail --error' in t, GMAIL_FUNDS),
+    ("  ...a failed send continues",     lambda t, k: "log FAILED for that channel in STEP 5 and CONTINUE" in t,
+                                          GMAIL_FUNDS),
+    ("  ...one attempt, no retry",       lambda t, k: "one send_message attempt per email, per round" in t,
+                                          GMAIL_FUNDS),
+    ("  ...no Mail.app improvising",     lambda t, k: "do not open Mail.app or write AppleScript" in t,
+                                          GMAIL_FUNDS),
     ("repeat-add pause rule (Oct 3)",  lambda t, k: "REPEAT-ADD PAUSE (standing instruction from Ian, Oct 3 2026" in t, None),
     ("held rounds write nothing (Oct 3)", lambda t, k: "MEMORY_FILE ON HELD ROUNDS (standing instruction from Ian, Oct 3 2026)" in t, None),
     ("  ...single Last-intraday line", lambda t, k: "Last intraday status:" in t, None),

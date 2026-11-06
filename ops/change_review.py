@@ -505,21 +505,19 @@ def cmd_review(a):
         f.write(body + "\n")
     print(json.dumps(rv, indent=2, default=str) if a.json else body)
     if a.email:
-        flag = os.path.join(METRICS, "review-%s.emailed" % today)
-        if os.path.exists(flag) and not a.force_email:
-            print("\nemail: already sent today (%s) - skipped" % flag)
-            return
-        import notify
-        fd, note = notify._acquire_mail_lock()
-        try:
-            r = notify.send_mail(TO, subject, body)
-            if r == "handed":
-                notify.confirm_left_outbox([subject])
-        finally:
-            notify._release_mail_lock(fd)
-        print("\nemail to %s: %s%s" % (TO, r, (" (" + note + ")") if note else ""))
-        if r == "handed":
-            open(flag, "w").write(datetime.datetime.now().isoformat())
+        # 2026-11-04 Ian: Mail.app is dropped and all email now goes through the
+        # Gmail connector, which only a Claude session can call. This digest runs
+        # from launchd (com.ianlee.stockagent-change-record), so there is no
+        # session here and no transport to use: write the composed email to a file
+        # and say plainly that email was SKIPPED. The digest is never lost - it is
+        # in review-<date>.txt and in the .email file below, ready to be sent by
+        # hand or read off the dashboard.
+        out = os.path.join(METRICS, "review-%s.email" % today)
+        with open(out, "w") as f:
+            f.write("To: %s\nSubject: %s\n\n%s\n" % (TO, subject, body))
+        print("\nemail: SKIPPED (no Gmail connector from launchd; Mail.app dropped "
+              "2026-11-04). Digest written to %s - send it with the Gmail connector "
+              "send_message if you want it in the inbox." % out)
 
 
 def cmd_list(_a):
