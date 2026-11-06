@@ -55,6 +55,9 @@ ops/evals/
 .day_baseline.json
 ops/notify_results.jsonl
 ops/.notify_mail.lock
+# Batched LINE notifications waiting for ops/notify_flush.py (one dir per ET
+# trading day per slot, plus the .sent marker) - runtime state, not source.
+ops/.notify_spool/
 ops/_anomaly_last_export.json
 ops/.event_calendar_cache.json
 old-copies/

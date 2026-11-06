@@ -42,6 +42,12 @@ class Config:
     # follow the machine's local zone. Does NOT affect market hours, which are
     # always US Eastern.
     timezone: str | None
+    # AI fund the built-in auto-trade loop trades, as a scorecard key
+    # ("agentic"), an account name ("Agentic AI Native Trader") or a portfolio
+    # name ("Agentic AI Native Fund"). None = the default AI fund (the oldest
+    # AI account), which is the historical behaviour. A value that does not
+    # resolve disarms the loop rather than falling back to the default fund.
+    ai_fund: str | None = None
 
     @property
     def db_url(self) -> str:
@@ -97,4 +103,5 @@ def load_config() -> Config:
         not in ("0", "false", "no"),
         show_ai_panel=os.getenv("STOCK_AGENT_AI_PANEL", "0") in ("1", "true", "yes"),
         timezone=os.getenv("STOCK_AGENT_TZ") or None,
+        ai_fund=os.getenv("STOCK_AGENT_AI_FUND") or None,
     )

@@ -12,13 +12,15 @@ import asyncio
 import json
 import logging
 import math
+import os
 import random
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, RedirectResponse
@@ -87,6 +89,9 @@ _ai_status: dict = {
     "reason": None,          # why auto-trading is off / what it's waiting for
     "interval_min": None,    # [lo, hi]
     "market_hours_only": True,
+    "fund": None,            # AI account the loop trades (None = not identified)
+    "fund_portfolio": None,  # that account's fund
+    "fund_key": None,        # its notify/scorecard key, when it has one
     "next_run_at": None,
     "last_run_at": None,
     "last_summary": None,
@@ -94,14 +99,21 @@ _ai_status: dict = {
 }
 
 
-def _run_ai_round() -> dict:
+def _run_ai_round(fund: str | None = None) -> tuple[str | None, dict]:
+    """One round on ``fund`` (None = the default AI fund), with its notify fund
+    key (see _notify_round). ``fund`` is a selector _resolve_ai understands: an
+    account name or a portfolio name. An unresolvable one raises — the caller
+    must never silently get the default fund's book."""
     from ..ai.trader import run_ai_trader
 
     with get_session() as s:
-        return run_ai_trader(s, _ai_portfolio(s))
+        acct, p = _resolve_ai(s, fund)
+        return _scorecard_key(acct.name), run_ai_trader(s, p)
 
 
-async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
+async def _autotrade_loop(
+    lo: int, hi: int, market_hours_only: bool, fund: str | None = None
+) -> None:
     from ..ai.trader import is_us_market_open
 
     while True:
@@ -116,8 +128,9 @@ async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
             log.info("auto-trade skipped: market closed")
             continue
         try:
-            result = await asyncio.to_thread(_run_ai_round)
+            fund_key, result = await asyncio.to_thread(_run_ai_round, fund)
             _perf_cache.clear()  # the round may have traded
+            _notify_round_bg(fund_key, result)
             executed = sum(1 for d in result["decisions"] if d["executed"])
             _ai_status["last_run_at"] = datetime.now(timezone.utc).isoformat()
             _ai_status["last_summary"] = (
@@ -128,6 +141,66 @@ async def _autotrade_loop(lo: int, hi: int, market_hours_only: bool) -> None:
         except Exception as exc:  # keep the loop alive on any failure
             _ai_status["last_error"] = str(exc)
             log.warning("auto-trade round failed: %s", exc)
+
+
+def _autotrade_fund(selector: str | None) -> tuple[str, str, str | None]:
+    """(account name, portfolio name, notify fund key) for the loop's fund.
+
+    ``selector`` may be a scorecard key ("agentic"), an account name or a
+    portfolio name; the key form is translated here because
+    ``service.resolve_ai_account`` only knows names. None = the default AI
+    fund. Raises PortfolioError when the fund does not exist, is not an AI
+    account, or has no portfolio to trade.
+    """
+    sel = (selector or "").strip()
+    key = _scorecard_key(sel) if sel else None
+    if key:  # "agentic" / "Agentic AI Native Fund" -> the account name
+        sel = _SCORECARD_FUNDS[key][1]
+    with get_session() as s:
+        acct = service.resolve_ai_account(s, sel or None)
+        portfolio = service.ai_portfolio(s, acct)  # a fund with no book cannot trade
+        return acct.name, portfolio.name, _scorecard_key(acct.name)
+
+
+def _arm_autotrade(cfg) -> tuple[int, int, str | None] | None:
+    """Whether the built-in auto-trade loop runs, and on which fund.
+
+    Returns ``(lo, hi, fund)`` to arm it — ``fund`` being the selector each
+    round passes to _resolve_ai, None meaning the default AI fund — or None to
+    leave auto-trading off, with the why in ``_ai_status["reason"]``.
+
+    A configured STOCK_AGENT_AI_FUND that does not resolve is fatal to the
+    loop, never a quiet fall back to the default fund: a misconfigured
+    selector must not trade another fund's book.
+    """
+    _ai_status["panel"] = cfg.show_ai_panel
+    _ai_status["market_hours_only"] = cfg.ai_market_hours_only
+    _ai_status.update(auto=False, fund=None, fund_portfolio=None, fund_key=None)
+
+    fund: str | None = None
+    try:
+        name, portfolio, key = _autotrade_fund(cfg.ai_fund)
+        _ai_status.update(fund=name, fund_portfolio=portfolio, fund_key=key)
+        if cfg.ai_fund:
+            fund = name
+    except service.PortfolioError as exc:
+        if cfg.ai_fund:
+            reason = f"STOCK_AGENT_AI_FUND '{cfg.ai_fund}' does not resolve: {exc}"
+            _ai_status.update(reason=reason, last_error=reason)
+            log.error("auto-trading disabled: %s", reason)
+            return None
+        # No fund named: the default fund is only being identified for status.
+        log.warning("could not identify the default AI fund: %s", exc)
+
+    if cfg.ai_interval_min is None:
+        _ai_status["reason"] = "STOCK_AGENT_AI_INTERVAL not set"
+        return None
+    if not cfg.ai_enabled:
+        _ai_status["reason"] = "ANTHROPIC_API_KEY not set"
+        return None
+    lo, hi = cfg.ai_interval_min
+    _ai_status.update(auto=True, reason=None, interval_min=[lo, hi])
+    return lo, hi, fund
 
 
 async def _order_queue_loop() -> None:
@@ -172,17 +245,16 @@ async def _startup() -> None:
     _spawn(_order_queue_loop())
 
     cfg = load_config()
-    _ai_status["panel"] = cfg.show_ai_panel
-    _ai_status["market_hours_only"] = cfg.ai_market_hours_only
-    if cfg.ai_interval_min is None:
-        _ai_status["reason"] = "STOCK_AGENT_AI_INTERVAL not set"
-    elif not cfg.ai_enabled:
-        _ai_status["reason"] = "ANTHROPIC_API_KEY not set"
+    armed = _arm_autotrade(cfg)
+    if armed is None:
+        log.info("auto-trading off: %s", _ai_status["reason"])
     else:
-        lo, hi = cfg.ai_interval_min
-        _ai_status.update(auto=True, reason=None, interval_min=[lo, hi])
-        _spawn(_autotrade_loop(lo, hi, cfg.ai_market_hours_only))
-        log.info("auto-trading enabled: every %s-%s min", lo, hi)
+        lo, hi, fund = armed
+        _spawn(_autotrade_loop(lo, hi, cfg.ai_market_hours_only, fund))
+        log.info(
+            "auto-trading enabled: every %s-%s min on %s",
+            lo, hi, _ai_status["fund_portfolio"] or "the default AI fund",
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1087,6 +1159,7 @@ def ai_run(body: AIRunRequest, authorization: str | None = Header(None)) -> dict
         try:
             result = run_ai_trader(s, p, watchlist=body.watchlist)
             _perf_cache.clear()  # the round may have traded
+            _notify_round_bg(_scorecard_key(acct.name), result)
             return result
         except AIUnavailableError as exc:
             raise HTTPException(400, str(exc))
@@ -1233,6 +1306,12 @@ _SCORECARD_FUNDS: dict[str, tuple[str, str]] = {  # key -> (portfolio, account);
     "cruise": ("Cruise AI Fund", "Cruise AI Trader"),
     "bold": ("Bold AI Fund", "Bold AI Trader"),
     "rocket": ("Rocket AI Fund", "Rocket AI Trader"),
+    # 2026-11-05: Agentic has no Claude scheduled prompt and no ops/round_context
+    # token, so it trades in-app only. It is here so its rounds resolve a notify
+    # fund key instead of being skipped with "account has no notify fund key";
+    # ``/api/scorecard?fund=agentic`` consequently 503s (decision_ledger.py has no
+    # such fund) where it used to 404.
+    "agentic": ("Agentic AI Native Fund", "Agentic AI Native Trader"),
 }
 _SCORECARD_TTL = 30 * 60.0
 _scorecard_cache: dict[str, tuple[float, dict]] = {}
@@ -1262,6 +1341,139 @@ def _run_ledger(key: str) -> dict:
     if not lines:
         raise RuntimeError("decision_ledger printed nothing")
     return json.loads(lines[-1])
+
+
+# --------------------------------------------------------------------------- #
+# Trade notifications for in-app rounds (ops/notify.py, run out of process)
+# --------------------------------------------------------------------------- #
+# The Claude desktop rounds notify email-en / email-ja / LINE through
+# ops/notify.py; rounds run inside this server (the auto-trade loop and
+# POST /api/ai/run) traded silently. Same payload shape and the same subject
+# conventions as a desktop trade notification, so both arrive looking alike.
+# Downstream only, by design: no notification can touch the round, the loop or
+# the API response — it runs in a daemon thread, with a subprocess timeout, and
+# every failure is a log warning.
+#
+# Only the EN body is the trader's own prose. The in-app round has no translator
+# (that would mean a second model call inside the request), so the JA and ZH
+# bodies carry localized headers plus the language-neutral fill lines, and the
+# rationale as written — in English, labelled as such.
+_NOTIFY = _REPO_ROOT / "ops" / "notify.py"
+# notify.py can legitimately take minutes: up to 90s waiting for the cross-fund
+# Mail lock, then 75s confirming the messages left Mail's outbox.
+_NOTIFY_TIMEOUT = 300.0
+_JA_FUND_LABEL = {"ai": "AIファンド"}  # the only fund with a Japanese label in the prompts
+_NOTIFY_TEXT = {
+    "en": {"account": "Account", "trade": "trade", "trades": "Trades",
+           "queued": "queued for the open", "shares": "shares",
+           "why": "Rationale", "tldr": "TL;DR",
+           "counts": "%(executed)d executed, %(queued)d queued for the open"},
+    "ja": {"account": "口座", "trade": "取引", "trades": "取引",
+           "queued": "寄り付きで執行予定", "shares": "株",
+           "why": "判断理由 (英語原文)", "tldr": "要点",
+           "counts": "約定 %(executed)d 件、寄り付き待ち %(queued)d 件"},
+    "zh": {"account": "帳戶", "trade": "交易", "trades": "交易",
+           "queued": "等待開盤執行", "shares": "股",
+           "why": "理由 (英文原文)", "tldr": "摘要",
+           "counts": "已成交 %(executed)d 筆、等待開盤 %(queued)d 筆"},
+}
+
+
+def _notify_trades(result: dict) -> list[dict]:
+    """The round's decisions that actually moved: filled or queued for the open."""
+    return [d for d in result.get("decisions") or [] if d.get("executed") or d.get("queued")]
+
+
+def _notify_body(lang: str, label: str, subject: str, result: dict, traded: list[dict]) -> str:
+    t = _NOTIFY_TEXT[lang]
+    counts = t["counts"] % {
+        "executed": sum(1 for d in traded if d.get("executed")),
+        "queued": sum(1 for d in traded if d.get("queued")),
+    }
+    fills = []
+    for d in traded:
+        qty = f" {d['quantity']:g} {t['shares']}" if d.get("quantity") else ""
+        tail = (f" @ {d['price']:,.2f}" if d.get("price")
+                else f" — {t['queued']}" if d.get("queued") else "")
+        fills.append(f"{d['ticker']} {d['action']}{qty}{tail}")
+    lines = [f"{t['account']}: {label}", subject, "", t["tldr"], f"- {counts}"]
+    lines += [f"- {f}" for f in fills]
+    lines += ["", "-" * 40, ""]
+    if result.get("summary"):
+        lines += [str(result["summary"]), ""]
+    lines.append(f"{t['trades']}:")
+    for d, fill in zip(traded, fills):
+        lines += [fill, f"  {t['why']}: {d.get('rationale') or '-'}"]
+    return "\n".join(lines)
+
+
+def _trade_notification(fund_key: str, result: dict) -> dict | None:
+    """The notify.py payload for this round, or None on a pure-HOLD round."""
+    traded = _notify_trades(result)
+    if not traded:
+        return None
+    label = _SCORECARD_FUNDS[fund_key][0]  # mirrors notify.FUND_LABEL
+    ja_label = _JA_FUND_LABEL.get(fund_key, label)
+    parts = ", ".join(dict.fromkeys(f"{d['ticker']} {d['action']}" for d in traded))
+    subjects = {
+        "en": f"{label} {_NOTIFY_TEXT['en']['trade']} — {parts}",
+        "ja": f"{ja_label} {_NOTIFY_TEXT['ja']['trade']} — {parts}",
+        "zh": f"{label} {_NOTIFY_TEXT['zh']['trade']} — {parts}",
+    }
+    return {
+        "kind": "trade",
+        "subject_en": subjects["en"],
+        "body_en": _notify_body("en", label, subjects["en"], result, traded),
+        "subject_ja": subjects["ja"],
+        "body_ja": _notify_body("ja", ja_label, subjects["ja"], result, traded),
+        "body_zh": _notify_body("zh", label, subjects["zh"], result, traded),
+    }
+
+
+def _notify_round(fund_key: str | None, result: dict) -> None:
+    """Notify one in-app AI round through ops/notify.py. Never raises."""
+    try:
+        if not fund_key:
+            log.warning("trade notification skipped: account has no notify fund key")
+            return
+        payload = _trade_notification(fund_key, result)
+        if payload is None:
+            return  # nothing executed or queued — not a trade notification
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix=f"notify-{fund_key}-", suffix=".json",
+            delete=False, encoding="utf-8",
+        ) as f:
+            json.dump(payload, f, ensure_ascii=False)
+            path = f.name
+        # The payload file belongs to notify.py from here: it deletes it when
+        # every channel went out, and deliberately KEEPS it when an email needs
+        # the manual Gmail fallback. Never remove it here.
+        py = _REPO_ROOT / ".venv" / "bin" / "python"
+        cmd = [str(py) if py.exists() else sys.executable, str(_NOTIFY), fund_key, path]
+        # This process has no Claude session, so notify.py's default "session"
+        # transport would compose the hand-off emails and never send them. Forced
+        # per subprocess, not in notify_config.json, so a desktop session running
+        # notify.py itself keeps the hand-off block it knows how to act on.
+        # Spread os.environ: a bare env= would strip PATH/HOME and gog's own
+        # config and keyring lookups go with them.
+        env = {**os.environ, "NOTIFY_EMAIL_TRANSPORT": "gog"}
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=_NOTIFY_TIMEOUT, cwd=str(_REPO_ROOT), env=env)
+        if r.returncode != 0:
+            log.warning("trade notification exited %s: %s", r.returncode,
+                        (r.stderr or r.stdout or "").strip()[-400:])
+        else:
+            log.info("trade notification sent: %s", payload["subject_en"])
+    except Exception as exc:  # the trade and the journal already stand
+        log.warning("trade notification failed (round unaffected): %s", exc)
+
+
+def _notify_round_bg(fund_key: str | None, result: dict) -> None:
+    """Hand the notification to a daemon thread so it is off the round's path."""
+    try:
+        Thread(target=_notify_round, args=(fund_key, result), daemon=True).start()
+    except Exception as exc:
+        log.warning("could not start the trade notification: %s", exc)
 
 
 # --------------------------------------------------------------------------- #

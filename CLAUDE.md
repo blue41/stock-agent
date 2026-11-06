@@ -159,7 +159,9 @@ through `POST /api/trade` with the per-account token.
 
 `ANTHROPIC_API_KEY` (all AI features) · `STOCK_AGENT_MODEL` ·
 `STOCK_AGENT_DB` · `STOCK_AGENT_TZ` · `STOCK_AGENT_AI_INTERVAL` (e.g. `30-60`,
-built-in auto-trade) · `STOCK_AGENT_AI_MARKET_HOURS_ONLY` ·
+built-in auto-trade) · `STOCK_AGENT_AI_FUND` (which AI fund that loop trades —
+scorecard key, account name or portfolio name; unset = the default AI fund,
+unresolvable = loop stays off) · `STOCK_AGENT_AI_MARKET_HOURS_ONLY` ·
 `STOCK_AGENT_AI_PANEL` · `FINNHUB_API_KEY` (real-time US quotes + stream) ·
 `BRIGHTDATA_API_TOKEN`/`BRIGHTDATA_SERP_ZONE` (extra news source — unverified
 against a live token).
