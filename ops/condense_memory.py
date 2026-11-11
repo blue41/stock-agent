@@ -43,12 +43,79 @@ def split_blocks(text):
     return [b for b in text.split("\n\n") if b.strip()]
 
 
+def fit_to_cap(head, reg0, note, keep, lessons, cap, today):
+    """Bring the condensed file to <= cap bytes; returns (text, [what was done]).
+
+    2026-11-10: the age/level filter alone could finish "successfully" on a file that
+    was over the cap, because the always-kept head (Rocket's registry: ~40 KB of the
+    50 KB cap) was never measured against it. Steps, least harmful first, each only
+    while the file is still over the cap:
+      1. drop earlier "> Condensed" notes (each run added one and kept the rest)
+      2. drop kept narrative blocks, oldest first (never OPERATING NOTES)
+      3. trim the longest registry bullets from the MIDDLE: the opening sentence
+         (entry + thesis) and the newest sentences at the end (current levels) stay,
+         the oldest history after the opening goes, with a marker left in its place.
+    The full original is archived before anything is written.
+    """
+    head, keep, actions = list(head), list(keep), []
+    build = lambda: "\n\n".join(head + [note] + keep) + "\n\n" + lessons + "\n"  # noqa: E731
+    size = lambda: len(build().encode())                                         # noqa: E731
+    if size() <= cap:
+        return build(), actions
+
+    old_notes = [b for b in keep if b.lstrip().startswith("> Condensed ")]
+    if old_notes:
+        keep = [b for b in keep if b not in old_notes]
+        actions.append("dropped %d earlier condense note(s)" % len(old_notes))
+
+    n = 0
+    while size() > cap:
+        i = next((i for i, b in enumerate(keep)
+                  if not b.strip().startswith("<!-- OPERATING NOTES START -->")), None)
+        if i is None:
+            break
+        del keep[i]
+        n += 1
+    if n:
+        actions.append("dropped %d more narrative block(s), oldest first" % n)
+
+    marker = "[older history trimmed %s - full line in memory-archive]" % today
+    trimmed = {}
+    while size() > cap:
+        best = None                                   # (bytes, block idx, line idx, parts)
+        for bi in range(reg0, len(head)):
+            for li, line in enumerate(head[bi].split("\n")):
+                if not line.lstrip().startswith("- "):
+                    continue
+                parts = line.split(". ")
+                spare = len(parts) - (3 if marker in parts else 2)   # opening + newest stay
+                if spare > 0 and (best is None or len(line.encode()) > best[0]):
+                    best = (len(line.encode()), bi, li, parts)
+        if best is None:
+            break
+        _, bi, li, parts = best
+        if marker not in parts:
+            parts.insert(1, marker)
+        del parts[2]                                  # oldest sentence after the opening
+        lines = head[bi].split("\n")
+        lines[li] = ". ".join(parts)
+        head[bi] = "\n".join(lines)
+        name = parts[0].lstrip("- ").split(" ")[0]
+        trimmed[name] = trimmed.get(name, 0) + 1
+    if trimmed:
+        actions.append("trimmed oldest registry history: " + ", ".join(
+            "%s -%d sentence(s)" % kv for kv in sorted(trimmed.items())))
+    return build(), actions
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("fund", choices=sorted(FUNDS))
     ap.add_argument("--days", type=int, default=3)
     ap.add_argument("--per-ticker", type=int, default=2)
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--max-bytes", type=int, default=None,
+                    help="override the fund's MEMORY_FILE_MAX_BYTES cap")
     a = ap.parse_args()
 
     fname, portfolio = FUNDS[a.fund]
@@ -57,6 +124,8 @@ def main():
     path, _w = memfile.resolve(a.fund)
     if not path:
         sys.exit("memory file not found: " + fname)
+    import memwrite
+    cap = a.max_bytes or memwrite.cap_for(a.fund)   # same cap memwrite.py reports against
 
     src = open(path, encoding="utf-8").read()
     tickers = held_tickers(portfolio)
@@ -118,12 +187,19 @@ def main():
             "> The platform journal is the authoritative history; the full previous file is archived at\n"
             "> ~/Documents/Documents - Mac/Claude/Projects/Stock Finance/memory-archive/." %
             (datetime.date.today().isoformat(), a.days))
-    new = "\n\n".join(head + [note] + keep) + "\n\n" + lessons + "\n"
+    new, cap_actions = fit_to_cap(head, reg[0], note, keep, lessons, cap,
+                                  datetime.date.today().isoformat())
 
     print("%s: %d -> %d bytes (%.0f%% smaller) | head %d, kept %d, dropped %d"
           % (fname, len(src.encode()), len(new.encode()),
              100 * (1 - len(new.encode()) / max(len(src.encode()), 1)),
              len(head), len(keep), dropped))
+    for act in cap_actions:
+        print("   CAP %d: %s" % (cap, act))
+    if len(new.encode()) > cap:
+        # Never report success on a file that is still over the cap.
+        sys.exit("STILL OVER CAP: %d > %d bytes after every cap step - nothing written. "
+                 "The registry and lessons need a manual rewrite." % (len(new.encode()), cap))
     print("   held: " + ", ".join("%s=%d" % (t, per_t[t]) for t in sorted(tickers)))
     missing = [t for t in sorted(tickers) if not re.search(r"\b%s\b" % re.escape(t), "\n".join(head))]
     if missing:
@@ -133,6 +209,10 @@ def main():
         return
     os.makedirs(ARCHIVE, exist_ok=True)
     dest = os.path.join(ARCHIVE, fname[:-3] + "-full-" + datetime.date.today().isoformat() + ".md")
+    if os.path.exists(dest):
+        # A second run on the same day must not overwrite the day's first full archive
+        # with an already-condensed file (the cap steps can trim registry history).
+        dest = dest[:-3] + "-" + datetime.datetime.now().strftime("%H%M%S") + ".md"
     shutil.copy(path, dest)
     open(path, "w", encoding="utf-8").write(new)
     print("   archived -> " + dest + "\n   written.")
