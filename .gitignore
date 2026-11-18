@@ -62,3 +62,11 @@ ops/_anomaly_last_export.json
 ops/.event_calendar_cache.json
 old-copies/
 ops/change_metrics/
+
+# local backups and scratch
+*.bak-*
+.env.bak-*
+.scratch/
+ops/.config-backups/
+ops/_export/
+ops/_mh_live_*.json
