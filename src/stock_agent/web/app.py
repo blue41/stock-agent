@@ -526,6 +526,37 @@ def portfolio_detail(name: str) -> dict:
         return _portfolio_snapshot(p)
 
 
+# Duplicate-fill guard for POST /api/trade: a second identical order (same
+# portfolio + ticker + side + quantity) within _DUP_TRADE_WINDOW_S of an
+# accepted one is refused with 409 instead of filling again (Rocket double-sold
+# MU on a client retry). In-memory and per process: it resets on restart and
+# covers only this endpoint; the AI trader and the CLI call the service directly.
+_DUP_TRADE_WINDOW_S = 60.0
+_RECENT_TRADES: dict[tuple, float] = {}
+_RECENT_TRADES_LOCK = Lock()
+
+
+def _reserve_trade(key: tuple, now: float | None = None) -> bool:
+    """Claim *key* for the window; False when an identical order was accepted
+    within it. Check-and-insert is one critical section so two overlapping
+    identical requests cannot both pass."""
+    now = time.monotonic() if now is None else now
+    with _RECENT_TRADES_LOCK:
+        for k, seen in list(_RECENT_TRADES.items()):
+            if now - seen >= _DUP_TRADE_WINDOW_S:
+                del _RECENT_TRADES[k]
+        if key in _RECENT_TRADES:
+            return False
+        _RECENT_TRADES[key] = now
+        return True
+
+
+def _release_trade(key: tuple) -> None:
+    """Drop a reservation whose order did not go through, so a retry can."""
+    with _RECENT_TRADES_LOCK:
+        _RECENT_TRADES.pop(key, None)
+
+
 @app.post("/api/trade")
 def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
     """Execute at the live price — or, when the market is closed, queue the
@@ -546,14 +577,27 @@ def trade(body: TradeRequest, authorization: str | None = Header(None)) -> dict:
             raise HTTPException(404, str(exc))
         if p.account:
             _require_account_auth(s, p.account, authorization)
+        dup_key = (p.id, body.ticker.strip().upper(), side, body.quantity)
+        if not _reserve_trade(dup_key):
+            raise HTTPException(
+                409,
+                f"Duplicate order: an identical {side.value} of {body.quantity:g} "
+                f"{body.ticker.strip().upper()} on {p.name} was accepted within "
+                f"the last {_DUP_TRADE_WINDOW_S:g}s and was not filled again.",
+            )
         try:
             result = service.place_order(
                 s, p, body.ticker, side, body.quantity, note=body.note
             )
         except service.PortfolioError as exc:
+            _release_trade(dup_key)
             raise HTTPException(400, str(exc))
         except MarketDataError as exc:
+            _release_trade(dup_key)
             raise HTTPException(502, str(exc))
+        except BaseException:
+            _release_trade(dup_key)
+            raise
         _perf_cache.clear()  # the ledger changed — cached windows are stale
         if isinstance(result, PendingOrder):
             return {
