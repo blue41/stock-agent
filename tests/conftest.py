@@ -22,3 +22,12 @@ def _isolate_day_baseline_pin(tmp_path, monkeypatch):
     # 2026-10-23: pins now come from the daily bar (Yahoo); tests never hit the network for it
     monkeypatch.setattr(market, "_bar_previous_close", lambda t: None)
     market._PIN_UNVERIFIED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_duplicate_trade_guard(monkeypatch):
+    """POST /api/trade remembers accepted orders in-process for a short window;
+    scratch DBs reuse portfolio ids, so one test's fill must not 409 the next."""
+    from stock_agent.web import app as web
+
+    monkeypatch.setattr(web, "_RECENT_TRADES", {})
