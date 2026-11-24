@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,7 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ops"))
 import notify  # noqa: E402
 import notify_flush  # noqa: E402
 
-DATE = "2026-11-03"
+# Relative to today: flush() prunes spool days older than SPOOL_KEEP_DAYS, so a
+# fixed date silently turns every flush test into a pruned-spool test.
+_TODAY = datetime.now(ZoneInfo(notify.MARKET_TZ))
+DATE = (_TODAY - timedelta(days=1)).strftime("%Y-%m-%d")
+PREV_DATE = (_TODAY - timedelta(days=2)).strftime("%Y-%m-%d")
 
 
 def payload(kind, zh="身體", **kw):
@@ -172,7 +178,7 @@ def test_the_flush_sends_one_push_in_fleet_order_wrap_before_retro(spool, sent):
     assert code == 0
     assert len(sent) == 1                                # ONE push for the whole slot
     text = sent[0]["message"]
-    assert "收盤總結 2026-11-03 · 3 檔基金" in text.splitlines()[0]
+    assert "收盤總結 %s · 3 檔基金" % DATE in text.splitlines()[0]
     headers = [ln for ln in text.splitlines() if ln.startswith("── ")]
     assert headers == ["── AI Fund · 收盤 ──", "── AI Fund · 覆盤 ──",
                        "── Cruise AI Fund · 收盤 ──", "── Cruise AI Fund · 覆盤 ──",
@@ -273,7 +279,7 @@ def test_a_stray_file_in_the_spool_is_ignored(spool, sent):
 
 
 def test_only_the_asked_for_date_is_flushed(spool, sent):
-    notify.spool_webhook("ai", "yesterday", "wrap", date="2026-11-02", root=str(spool))
+    notify.spool_webhook("ai", "yesterday", "wrap", date=PREV_DATE, root=str(spool))
     notify.spool_webhook("ai", "today", "wrap", date=DATE, root=str(spool))
 
     notify_flush.flush("post", DATE, root=str(spool))
@@ -330,3 +336,88 @@ def test_beyond_five_bubbles_the_fifth_is_truncated(spool):
 def test_a_short_message_round_trips_unchanged(spool):
     text = "Account: AI Fund\n\n收盤總結\n  indented\n"
     assert notify.split_bubbles(text) == [text]
+
+
+# --------------------------------------------------------------------------- #
+# the flush also resends failed English emails through gog (2026-11-15)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def gog(monkeypatch):
+    """Stub `gog gmail send`; returns the list of calls. No mail can leave."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        import subprocess as sp
+        calls.append(cmd)
+        return sp.CompletedProcess(cmd, 0, '{"id": "18fabc"}', "")
+
+    monkeypatch.setattr(notify.subprocess, "run", fake_run)
+    monkeypatch.setattr(notify, "gog_bin", lambda: "/opt/homebrew/bin/gog")
+    monkeypatch.setattr(notify, "_CFG", {"email_from": "en@example.com"})
+    return calls
+
+
+def _spool_failed_email(spool, eid="ai.brief.en.20261103T090611"):
+    d = spool / DATE / "email"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / (eid + ".json")
+    path.write_text(json.dumps({"id": eid, "channel": "email-en", "to": "en@example.com",
+                                "subject": "AI Fund - Pre-Market Brief", "body": "brief"}))
+    notify.record_send(eid, "fail", error="Gmail send_message server error")
+    return path
+
+
+def test_the_flush_resends_a_failed_email_after_the_line_push(spool, sent, gog, monkeypatch, capsys):
+    _spool_fleet(spool, funds=("ai",), kinds=("brief",))
+    path = _spool_failed_email(spool)
+    monkeypatch.setattr(sys, "argv", ["notify_flush.py", "pre", "--date", DATE])
+
+    with pytest.raises(SystemExit) as exc:
+        notify_flush.main()
+
+    assert exc.value.code == 0
+    assert len(sent) == 1                                 # the LINE digest went out
+    assert len(gog) == 1 and not path.exists()            # and the email was resent
+    out = capsys.readouterr().out
+    assert "EMAIL RESEND (gog fallback):" in out
+    recs = [json.loads(ln) for ln in Path(notify._RESULTS_PATH).read_text().splitlines()]
+    assert recs[-1]["transport"] == "gog_cli" and recs[-1]["outcome"] == "ok"
+
+
+def test_the_email_resend_runs_even_when_the_slot_was_already_flushed(spool, sent, gog, monkeypatch):
+    notify_flush.flush("pre", DATE, root=str(spool))       # claims the marker (EMPTY)
+    path = _spool_failed_email(spool)
+    monkeypatch.setattr(sys, "argv", ["notify_flush.py", "pre", "--date", DATE])
+
+    with pytest.raises(SystemExit) as exc:
+        notify_flush.main()
+
+    assert exc.value.code == 0 and len(gog) == 1 and not path.exists()
+
+
+def test_a_dry_run_flush_resends_no_email(spool, sent, gog, tmp_path, monkeypatch):
+    path = _spool_failed_email(spool)
+    out_file = tmp_path / "dry.txt"
+    monkeypatch.setattr(sys, "argv", ["notify_flush.py", "pre", "--date", DATE,
+                                      "--dry-run", str(out_file)])
+
+    with pytest.raises(SystemExit):
+        notify_flush.main()
+
+    assert gog == [] and path.exists()
+
+
+def test_a_failed_email_resend_makes_the_flush_exit_nonzero(spool, sent, monkeypatch):
+    def failing_run(cmd, **kw):
+        import subprocess as sp
+        return sp.CompletedProcess(cmd, 1, "", "gog: token expired")
+    monkeypatch.setattr(notify.subprocess, "run", failing_run)
+    monkeypatch.setattr(notify, "gog_bin", lambda: "/opt/homebrew/bin/gog")
+    monkeypatch.setattr(notify, "_CFG", {"email_from": "en@example.com"})
+    path = _spool_failed_email(spool)
+    monkeypatch.setattr(sys, "argv", ["notify_flush.py", "pre", "--date", DATE])
+
+    with pytest.raises(SystemExit) as exc:
+        notify_flush.main()
+
+    assert exc.value.code == 1 and path.exists()

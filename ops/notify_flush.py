@@ -25,10 +25,20 @@ spool nobody will read again.
 --dry-run writes the combined text and the bubble split to OUT_FILE: no marker,
 no push, nothing leaves the machine.
 
-Exit code 0 when the slot was sent, already sent, or empty; 1 when the push
-itself failed (the fault is in the marker, in ops/notify_results.jsonl, and in
-the usual alert email). To deliberately re-send a slot after fixing a transport
-fault, delete its .sent.<lang> marker - the spool files are still there.
+After the LINE push, the same run resends through gog any English email a
+Claude session could not deliver (notify.resend_spooled_emails: the copies
+notify.py spools under <date>/email/, resent when their id has a recorded
+`fail`, or no outcome at all and the copy is older than 15 minutes). Added
+2026-11-15 after three pre-market briefs were lost to a Gmail connector outage
+on Nov 13. This pass does not look at the slot marker, so it runs on an
+ALREADY SENT or EMPTY slot too, and it sweeps every day still in the spool, so
+an email that fails after the post flush goes out at 09:35 the next morning.
+
+Exit code 0 when the slot was sent, already sent, or empty and every email
+resend succeeded; 1 when the push itself failed (the fault is in the marker, in
+ops/notify_results.jsonl, and in the usual alert email) or an email resend
+failed. To deliberately re-send a slot after fixing a transport fault, delete
+its .sent.<lang> marker - the spool files are still there.
 
 Needs a line-bot that accepts "messages" on /send (lib/bubbles.js): a combined
 post slot is three bubbles, and an older bot rejects anything but a single
@@ -230,6 +240,17 @@ def main():
     print("NOTIFY FLUSH %s:" % a.slot)
     for line in lines:
         print("  " + line)
+    # Email fallback: whatever a session recorded as a failed send_message (or
+    # never recorded at all) goes out through gog now. Independent of the slot
+    # marker and of the date: it sweeps every copy still in the spool.
+    if not a.dry_run:
+        emails_ok, email_lines = notify.resend_spooled_emails(root=a.spool_dir)
+        if email_lines:
+            print("EMAIL RESEND (gog fallback):")
+            for line in email_lines:
+                print("  " + line)
+        if not emails_ok:
+            code = code or 1
     # A transport alert is now COMPOSED, not sent (notify.py no longer touches
     # Mail). This runs under launchd with no session reading stdout, so the block
     # lands in notify_flush.launchd.log as the record of what was not emailed.

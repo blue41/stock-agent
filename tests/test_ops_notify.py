@@ -23,6 +23,14 @@ STALE = "https://old-host.ngrok-free.app/send"
 LIVE = "https://new-host.ngrok-free.app"
 
 
+@pytest.fixture(autouse=True)
+def _never_touch_the_live_spool(tmp_path, monkeypatch):
+    """main() on the session transport now spools a copy of every email under
+    the spool root, and the live flush job resends what it finds there. Every
+    test in this module therefore gets its own spool root."""
+    monkeypatch.setenv("NOTIFY_SPOOL_DIR", str(tmp_path / "spool"))
+
+
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     path = tmp_path / "notify_config.json"
@@ -577,3 +585,197 @@ def test_selftest_never_sends_mail_on_the_gog_transport(cfg, gog, monkeypatch, c
     assert "would send to alert@example.com" in out
     assert "GMAIL SEND REQUIRED" not in out
     assert gog == []
+
+
+# --------------------------------------------------------------------------- #
+# email fallback spool: a copy of every handed-off email, resent via gog by the
+# flush when the session's one send_message attempt is recorded as fail
+# (2026-11-15, after three pre-market briefs were lost on Nov 13)
+# --------------------------------------------------------------------------- #
+DATE = "2026-11-13"
+
+
+@pytest.fixture
+def email_spool(tmp_path, monkeypatch):
+    root = tmp_path / "spool"
+    monkeypatch.setenv("NOTIFY_SPOOL_DIR", str(root))
+    monkeypatch.setattr(notify, "market_date", lambda: DATE)
+    monkeypatch.delenv("NOTIFY_EMAIL_TRANSPORT", raising=False)
+    return root
+
+
+def _spooled(root):
+    return sorted(p.name for p in (root / DATE / "email").glob("*.json")) \
+        if (root / DATE / "email").exists() else []
+
+
+def test_the_session_transport_spools_a_copy_of_each_handed_off_email(cfg, gog, email_spool,
+                                                                       tmp_path, monkeypatch, capsys):
+    _trade_payload(tmp_path, monkeypatch)
+    notify.main()
+
+    out = capsys.readouterr().out
+    assert "GMAIL SEND REQUIRED (2 email(s))" in out          # the hand-off is unchanged
+    assert gog == []                                          # and nothing was sent by gog
+    files = _spooled(email_spool)
+    assert len(files) == 2
+    copies = {json.loads((email_spool / DATE / "email" / f).read_text())["channel"]: f
+              for f in files}
+    en = json.loads((email_spool / DATE / "email" / copies["email-en"]).read_text())
+    assert en["to"] == "en@example.com" and en["subject"] == "S-EN" and en["body"] == "B-EN"
+    assert en["id"] == copies["email-en"][:-len(".json")]
+    assert "fallback copy: 2 email(s) kept" in out
+    # A status line about the fallback must never read as a channel outcome.
+    fallback = [ln for ln in out.splitlines() if "fallback copy" in ln][0]
+    assert "fail" not in fallback.lower() and not fallback.strip().startswith("email-")
+    handoff = _records(tmp_path)[0]
+    assert {e["id"] for e in handoff["emails"]} == {f[:-len(".json")] for f in files}
+
+
+def test_the_gog_transport_spools_nothing_because_it_already_sent(cfg, gog, email_spool,
+                                                                    tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("NOTIFY_EMAIL_TRANSPORT", "gog")
+    _trade_payload(tmp_path, monkeypatch)
+    notify.main()
+    assert len(gog) == 2 and _spooled(email_spool) == []
+
+
+def test_a_dry_run_spools_nothing(cfg, gog, email_spool, tmp_path, monkeypatch, capsys):
+    _trade_payload(tmp_path, monkeypatch)
+    monkeypatch.setenv("NOTIFY_MODE", "dry")
+    notify.main()
+    assert _spooled(email_spool) == [] and not (email_spool / DATE).exists()
+
+
+def test_a_spool_fault_never_fails_the_hand_off(cfg, gog, email_spool, tmp_path, monkeypatch, capsys):
+    # Point the spool root at a plain file: makedirs must fail.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    monkeypatch.setenv("NOTIFY_SPOOL_DIR", str(blocker))
+    _trade_payload(tmp_path, monkeypatch)
+
+    notify.main()
+
+    out = capsys.readouterr().out
+    assert "WARNING: fallback copy not written" in out
+    assert "GMAIL SEND REQUIRED (2 email(s))" in out
+
+
+def _spool_one(root, eid="ai.brief.en.20261113T090611", body="brief body", channel="email-en"):
+    d = root / DATE / "email"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / (eid + ".json")
+    path.write_text(json.dumps({"id": eid, "channel": channel, "to": "en@example.com",
+                                "subject": "AI Fund - Pre-Market Brief", "body": body}))
+    return path
+
+
+def test_record_send_ok_removes_the_copy_and_fail_keeps_it(gog, email_spool, tmp_path):
+    kept = _spool_one(email_spool, "cruise.brief.en.20261113T090217")
+    gone = _spool_one(email_spool, "bold.brief.en.20261113T090542")
+
+    notify.record_send("cruise.brief.en.20261113T090217", "fail", error="server error")
+    notify.record_send("bold.brief.en.20261113T090542", "ok", message_id="1a1d53c29f54a344")
+
+    assert kept.exists() and not gone.exists()
+
+
+def test_a_recorded_fail_is_resent_via_gog_and_the_copy_cleared(gog, email_spool, tmp_path):
+    path = _spool_one(email_spool)
+    notify.record_send("ai.brief.en.20261113T090611", "fail", error="timed out")
+
+    ok, lines = notify.resend_spooled_emails()
+
+    assert ok
+    assert len(gog) == 1
+    cmd = gog[0]["cmd"]
+    assert cmd[cmd.index("--to") + 1] == "en@example.com"
+    assert cmd[cmd.index("--subject") + 1] == "AI Fund - Pre-Market Brief"
+    assert gog[0]["body"] == "brief body"
+    assert not path.exists()
+    recs = _records(tmp_path)
+    assert [r["outcome"] for r in recs] == ["fail", "ok"]
+    assert recs[1]["transport"] == "gog_cli" and recs[1]["resend"] == "recorded fail"
+    assert recs[1]["email_id"] == "ai.brief.en.20261113T090611"
+    assert any("RESENT" in ln or "SENT via gog" in ln for ln in lines)
+
+
+def test_a_copy_with_no_outcome_waits_until_it_is_old(gog, email_spool, tmp_path):
+    import os
+    path = _spool_one(email_spool)
+    now = 1_800_000_000.0
+    os.utime(path, (now - 60, now - 60))                 # one minute old: a round in progress
+
+    ok, lines = notify.resend_spooled_emails(now=now)
+    assert ok and gog == [] and path.exists()
+    assert any("waiting" in ln for ln in lines)
+
+    os.utime(path, (now - 20 * 60, now - 20 * 60))       # twenty minutes: the session is gone
+    ok, lines = notify.resend_spooled_emails(now=now)
+    assert ok and len(gog) == 1 and not path.exists()
+    assert _records(tmp_path)[-1]["resend"].startswith("no outcome recorded after 20 min")
+
+
+def test_a_copy_already_recorded_ok_is_removed_without_sending(gog, email_spool, tmp_path):
+    path = _spool_one(email_spool)
+    notify._append_result(notify._send_record("ai.brief.en.20261113T090611", "ok",
+                                              notify.SESSION_TRANSPORT, message_id="x"))
+
+    ok, lines = notify.resend_spooled_emails()
+
+    assert ok and gog == [] and not path.exists()
+    assert any("already sent" in ln for ln in lines)
+
+
+def test_a_gog_failure_keeps_the_copy_and_the_flush_gives_up_after_three(gog, email_spool, tmp_path):
+    path = _spool_one(email_spool)
+    notify.record_send("ai.brief.en.20261113T090611", "fail", error="server error")
+    gog.rc, gog.stderr = 1, "gog: token expired"
+
+    for _ in range(3):
+        ok, lines = notify.resend_spooled_emails()
+        assert not ok and path.exists()
+    assert len(gog) == 3
+
+    ok, lines = notify.resend_spooled_emails()
+    assert not ok and len(gog) == 3                       # no fourth attempt
+    assert any("GAVE UP after 3 gog failures" in ln for ln in lines)
+    fails = [r for r in _records(tmp_path) if r["transport"] == "gog_cli"]
+    assert len(fails) == 3 and all(r["outcome"] == "fail" for r in fails)
+
+
+def test_a_resend_dry_run_sends_nothing_and_keeps_the_copy(gog, email_spool, tmp_path):
+    path = _spool_one(email_spool)
+    notify.record_send("ai.brief.en.20261113T090611", "fail", error="server error")
+
+    ok, lines = notify.resend_spooled_emails(dry_run=True)
+
+    assert ok and gog == [] and path.exists()
+    assert any("WOULD RESEND" in ln for ln in lines)
+    assert len(_records(tmp_path)) == 1                   # only the session's fail line
+
+
+def test_the_resend_sweeps_every_day_in_the_spool(gog, email_spool, tmp_path):
+    """An email that fails after the post flush must go out at 09:35 next morning."""
+    yesterday = email_spool / "2026-11-12" / "email"
+    yesterday.mkdir(parents=True)
+    path = yesterday / "rocket.retro.en.20261112T164000.json"
+    path.write_text(json.dumps({"id": "rocket.retro.en.20261112T164000", "channel": "email-en",
+                                "to": "en@example.com", "subject": "Retro", "body": "b"}))
+    notify.record_send("rocket.retro.en.20261112T164000", "fail", error="server error")
+
+    ok, _ = notify.resend_spooled_emails()
+
+    assert ok and len(gog) == 1 and not path.exists()
+
+
+def test_the_resend_emails_command_runs_the_pass(gog, email_spool, tmp_path, monkeypatch, capsys):
+    _spool_one(email_spool)
+    notify.record_send("ai.brief.en.20261113T090611", "fail", error="server error")
+    monkeypatch.setattr(sys, "argv", ["notify.py", "resend-emails"])
+
+    with pytest.raises(SystemExit) as exc:
+        notify.main()
+
+    assert exc.value.code == 0 and len(gog) == 1
+    assert "EMAIL RESEND (gog fallback):" in capsys.readouterr().out
