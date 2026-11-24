@@ -132,11 +132,16 @@ def _close_before(closes, today: date) -> float | None:
     baseline came out as Thursday's close, so every fund reported a two-day
     move.) Pure function of the series + the day so it is testable offline.
     """
+    return _last_bar_before(closes, today)[1]
+
+
+def _last_bar_before(closes, today: date) -> tuple[date | None, float | None]:
+    """(date, close) of the last bar strictly before ``today``; (None, None) if there is none."""
     for ts, value in zip(closes.index[::-1], closes.values[::-1]):
         day = ts.date() if hasattr(ts, "date") else ts
         if day < today:
-            return _as_float(value)
-    return None
+            return day, _as_float(value)
+    return None, None
 
 
 def _et_date() -> date:
@@ -266,6 +271,47 @@ def _pin_load(day: str) -> None:
 _PIN_RETRY_SEC = 600
 
 
+def _chart_previous_close(ticker: str, today: date) -> float | None:
+    """The close before ``today``'s session, from Yahoo's chart API (a second source).
+
+    ``chartPreviousClose`` is the close before the first bar of the requested range, so a range
+    that starts at today's ET midnight answers with the last close before today -- but ONLY when
+    the response holds today's own bar. Without it (pre-market) the range is empty and Yahoo may
+    hand back the prior session instead (the Oct 19 off-by-one-session bug), so that is unknown.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+    from datetime import timedelta
+
+    first = datetime.combine(today, dtime.min, tzinfo=MARKET_TZ)
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
+        f"?period1={int(first.timestamp())}&period2={int((first + timedelta(days=1)).timestamp())}"
+        "&interval=1d"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            result = json.load(r)["chart"]["result"][0]
+        days = {datetime.fromtimestamp(t, MARKET_TZ).date() for t in result.get("timestamp") or []}
+        if today not in days:
+            return None
+        v = _as_float(result["meta"].get("chartPreviousClose"))
+        return v if v is not None and math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _prev_weekday(today: date) -> date:
+    from datetime import timedelta
+
+    d = today - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
 def _bar_previous_close(ticker: str) -> float | None:
     """Last daily close strictly before today's ET date (Yahoo history), or None."""
     try:
@@ -275,8 +321,16 @@ def _bar_previous_close(ticker: str) -> float | None:
         # No dropna(): Yahoo's bar for a split date has Close=NaN (Stock Splits=8, Volume=0).
         # Dropping it made the session BEFORE the split look like "yesterday" (SNDK 2026-11-23:
         # pinned 94.39, the Nov 19 close; the Nov 20 close was 79.24). NaN here means unknown.
-        v = _close_before(hist["Close"], _et_date())
-        return v if v is not None and math.isfinite(v) else None
+        today = _et_date()
+        day, v = _last_bar_before(hist["Close"], today)
+        v = v if v is not None and math.isfinite(v) else None
+        if v is not None and day == _prev_weekday(today):
+            return v
+        # The bar is NaN, or the previous weekday has no bar (Yahoo dropped SNDK's 2026-11-23 bar
+        # entirely, leaving a NaN split placeholder as the last "session"), or it is a holiday.
+        # Ask a second Yahoo source; it wins, and the bar stands only if that cannot answer.
+        chart = _chart_previous_close(ticker, today)
+        return chart if chart is not None else v
     except Exception:
         return None
 

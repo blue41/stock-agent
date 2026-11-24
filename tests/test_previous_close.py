@@ -17,7 +17,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -246,6 +246,7 @@ def _split_week_yahoo(monkeypatch, fast_info=None):
     monkeypatch.setattr(market, "_et_date", lambda: date(2026, 11, 23))
     ticker = FakeTicker(hist, fast_info=fast_info)
     monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+    monkeypatch.setattr(market, "_chart_previous_close", lambda _t, _d: None)  # no 2nd source
 
 
 def test_nan_split_day_bar_is_unknown_not_the_session_before(monkeypatch):
@@ -267,4 +268,72 @@ def test_bar_previous_close_still_answers_for_ordinary_sessions(monkeypatch):
     monkeypatch.setattr(market, "_et_date", lambda: MONDAY)
     ticker = FakeTicker(hist)
     monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+    assert _REAL_BAR_PREVIOUS_CLOSE("CBRS") == FRI_CLOSE
+
+
+# --- 2026-11-24: Yahoo dropped SNDK's Nov 23 bar entirely; the daily bars were
+# Nov 19 94.39, Nov 20 NaN (split), Nov 24 (today) -> no previous close at all. A second
+# Yahoo source (chart API) must answer, but never off-by-one-session pre-market.
+TUE = date(2026, 11, 24)
+
+
+def _gap_yahoo(monkeypatch, today=TUE):
+    hist = _closes([PRE_SPLIT, SPLIT_DAY, "2026-11-24"], [94.39, float("nan"), 79.23])
+    monkeypatch.setattr(market, "_et_date", lambda: today)
+    ticker = FakeTicker(hist)
+    monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+
+
+def _chart_urlopen(monkeypatch, bar_days, prev=87.71, seen=None):
+    from datetime import datetime
+
+    def fake(req, timeout=None):
+        if seen is not None:
+            seen.append(req.full_url)
+        ts = [int(datetime(d.year, d.month, d.day, 10, tzinfo=market.MARKET_TZ).timestamp()) for d in bar_days]
+        body = {"chart": {"result": [{"timestamp": ts, "meta": {"chartPreviousClose": prev}}]}}
+        return io.BytesIO(json.dumps(body).encode())
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+
+
+def test_missing_session_falls_back_to_the_chart_previous_close(monkeypatch):
+    _gap_yahoo(monkeypatch)
+    seen = []
+    _chart_urlopen(monkeypatch, [TUE], seen=seen)
+    assert _REAL_BAR_PREVIOUS_CLOSE("SNDK") == 87.71
+    # the range starts at today's ET midnight, so chartPreviousClose is the close before today
+    first = int(datetime(2026, 11, 24, tzinfo=market.MARKET_TZ).timestamp())
+    assert f"period1={first}" in seen[0]
+
+
+def test_chart_fallback_is_unknown_without_todays_bar(monkeypatch):
+    """Pre-market the range is empty and Yahoo may answer with the prior session: unknown."""
+    _gap_yahoo(monkeypatch)
+    _chart_urlopen(monkeypatch, [], prev=94.39)
+    assert _REAL_BAR_PREVIOUS_CLOSE("SNDK") is None
+
+
+def test_chart_fallback_failure_is_unknown(monkeypatch):
+    _gap_yahoo(monkeypatch)
+    import urllib.request
+
+    def boom(req, timeout=None):
+        raise OSError("down")
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    assert _REAL_BAR_PREVIOUS_CLOSE("SNDK") is None
+
+
+def test_ordinary_previous_session_does_not_call_the_chart(monkeypatch):
+    hist = _closes([THU, FRI, MON], [THU_CLOSE, FRI_CLOSE, MON_PRICE])
+    monkeypatch.setattr(market, "_et_date", lambda: MONDAY)
+    ticker = FakeTicker(hist)
+    monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+
+    def no_call(_t, _d):
+        raise AssertionError("chart must not be asked when the previous weekday's bar is there")
+
+    monkeypatch.setattr(market, "_chart_previous_close", no_call)
     assert _REAL_BAR_PREVIOUS_CLOSE("CBRS") == FRI_CLOSE
