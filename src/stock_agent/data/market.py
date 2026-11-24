@@ -177,7 +177,9 @@ def get_quote(ticker: str) -> Quote:
     closes = hist["Close"].dropna() if hist is not None and not hist.empty else None
     if closes is not None and not closes.empty:
         price = _as_float(closes.iloc[-1])
-        prev_close = _close_before(closes, _et_date())
+        # the raw series, not ``closes``: a NaN bar before today is an unknown close, not a
+        # session to skip (see _bar_previous_close)
+        prev_close = _close_before(hist["Close"], _et_date())
         as_of = closes.index[-1].to_pydatetime()
 
     if price is None or prev_close is None:
@@ -268,10 +270,12 @@ def _bar_previous_close(ticker: str) -> float | None:
     """Last daily close strictly before today's ET date (Yahoo history), or None."""
     try:
         hist = _yf().Ticker(ticker).history(period="5d")
-        closes = hist["Close"].dropna() if hist is not None and not hist.empty else None
-        if closes is None or closes.empty:
+        if hist is None or hist.empty:
             return None
-        v = _close_before(closes, _et_date())
+        # No dropna(): Yahoo's bar for a split date has Close=NaN (Stock Splits=8, Volume=0).
+        # Dropping it made the session BEFORE the split look like "yesterday" (SNDK 2026-11-23:
+        # pinned 94.39, the Nov 19 close; the Nov 20 close was 79.24). NaN here means unknown.
+        v = _close_before(hist["Close"], _et_date())
         return v if v is not None and math.isfinite(v) else None
     except Exception:
         return None
@@ -333,6 +337,58 @@ def get_history(ticker: str, start: date, end: date):
         raise MarketDataError(
             f"No historical data for '{ticker}' in {start}..{end}."
         )
+    return _fill_split_day_closes(ticker, df)
+
+
+def _split_day_close(ticker: str, day: date) -> float | None:
+    """The official close of ``day``, for a split date whose daily bar has no close.
+
+    Yahoo's bar for a split date is a placeholder (Close=NaN, Volume=0, Stock Splits>0).
+    The chart meta ``chartPreviousClose`` is the close before the first bar of the range,
+    so a range that starts the day AFTER ``day`` answers with ``day``'s own close
+    (SNDK Nov 20 2026: 79.24; a range starting on Nov 20 gives Nov 19's 94.39).
+    None when no later session has a bar yet or the call fails.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+    from datetime import timedelta
+
+    first = datetime.combine(day + timedelta(days=1), dtime.min, tzinfo=MARKET_TZ)
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
+        f"?period1={int(first.timestamp())}&period2={int((first + timedelta(days=7)).timestamp())}"
+        "&interval=1d"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            result = json.load(r)["chart"]["result"][0]
+        if not result.get("timestamp"):
+            return None
+        return _as_float(result["meta"].get("chartPreviousClose"))
+    except Exception:
+        return None
+
+
+def _fill_split_day_closes(ticker: str, df):
+    """``df`` with each split-date placeholder's NaN Close replaced by the real close.
+
+    Without it every ``dropna()`` over the history erases the split date and prices it at the
+    pre-split session's close (SNDK Nov 20-22 2026: 94.39, true 79.24). Only a bar that says it
+    is a split date is touched, so a rate-limit NaN is still just missing; if the real close
+    cannot be fetched the NaN stays and callers behave as before.
+    """
+    if df is None or df.empty or "Stock Splits" not in df.columns:
+        return df
+    bad = df.index[df["Close"].isna() & (df["Stock Splits"] > 0)]
+    if len(bad) == 0:
+        return df
+    df = df.copy()
+    for ts in bad:
+        value = _split_day_close(ticker, ts.date() if hasattr(ts, "date") else ts)
+        if value is not None:
+            df.loc[ts, "Close"] = value
     return df
 
 
@@ -348,7 +404,7 @@ def close_price_on_or_before(ticker: str, day: date) -> float | None:
         return None
     if df.empty:
         return None
-    closes = df["Close"].dropna()
+    closes = _fill_split_day_closes(ticker, df)["Close"].dropna()
     return _as_float(closes.iloc[-1]) if not closes.empty else None
 
 
