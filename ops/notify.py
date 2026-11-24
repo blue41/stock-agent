@@ -56,6 +56,23 @@ double-send. Each gog outcome is appended to notify_results.jsonl in the same
 shape record-send writes, with transport "gog_cli". A gog failure is recorded
 as outcome "fail" and never raises - the LINE/webhook path is untouched.
 
+EMAIL FALLBACK SPOOL (2026-11-15, after the Nov 13 incident: the Gmail
+connector was down for 20+ minutes at the open, three pre-market briefs failed
+on their single send_message attempt, and nothing anywhere kept a copy). On the
+session transport every handed-off email is ALSO written to
+ops/.notify_spool/<YYYY-MM-DD ET>/email/<id>.json. `record-send <id> ok`
+removes that copy. ops/notify_flush.py (launchd, 09:35 and the post slot) then
+calls resend_spooled_emails(): a copy whose id has a recorded `fail` is resent
+through gog at once; a copy with no outcome at all (a session that died
+mid-send) is resent once it is older than EMAIL_RESEND_MIN_AGE_S; a copy whose
+id has an `ok` is simply removed. Each resend is recorded as transport
+"gog_cli" with a "resend" reason. After EMAIL_RESEND_MAX_ATTEMPTS gog failures
+the flush leaves the copy alone (the 14-day prune collects it). The bots' rule
+is unchanged - one send_message attempt, then record-send - the fallback is
+entirely downstream. `notify.py resend-emails [--dry-run]` runs the same pass
+by hand. If an email is ever resent by other means, `record-send <id> ok`
+is what stops the flush from sending it again.
+
 Chinese channel (LINE via ngrok) self-heals and self-reports:
   - If the ngrok tunnel rotated (ERR_NGROK_3200), it looks up the CURRENT
     public URL from the ngrok agent's local API, re-points notify_config.json
@@ -72,7 +89,7 @@ without ever delivering a real LINE message: it POSTs a payload with no
 required" AFTER validating the API key - identical to the safe manual probe
 (`curl -X POST .../send` with body `{}`). See NGROK_RUNBOOK.md.
 """
-import json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import glob, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from datetime import datetime
 
 OPS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -180,6 +197,7 @@ def pending_email_block():
         "  python3 %s record-send <id> fail --error \"<why>\"" % __file__,
         "If send_message fails, record it as fail, log FAILED in the round report, and",
         "CONTINUE - never retry notify.py and never improvise another transport.",
+        "(A send recorded as fail is resent automatically by the flush job through gog.)",
     ]
     return lines
 
@@ -415,6 +433,13 @@ def record_send(email_id, outcome, message_id=None, error=None):
     except Exception as e:
         print("RECORD FAILED: could not write %s (%s)" % (_RESULTS_PATH, e))
         return 1
+    if rec["outcome"] == "ok":
+        # Delivered: the fallback copy has done its job. A fail leaves it for
+        # the flush to resend. Best-effort - the outcome line above is the record.
+        try:
+            unspool_email(email_id)
+        except Exception:
+            pass
     print("recorded: %s %s%s" % (email_id, rec["outcome"],
                                  (" (" + message_id + ")") if message_id else ""))
     return 0
@@ -773,6 +798,148 @@ def dispatch_webhook(fund_key, p, mode="send", fund_label=""):
         return "SPOOL FAILED (%s) - sent directly: %s" % (e, send_webhook(text, mode, fund_label))
 
 
+# --- email fallback spool: resend via gog what a session could not send ------
+# 2026-11-15, after Nov 13: the Gmail connector failed or hung from 09:02 to at
+# least 09:24 ET, three pre-market briefs failed their one send_message attempt,
+# and the English body existed nowhere notify tooling could reach once each
+# session ended. Every email handed to a session is now copied here; `record-send
+# ok` removes the copy; the flush job resends what is left through gog, which
+# the headless in-app trader has used since Nov 5. Same spool root as the LINE
+# slots (NOTIFY_SPOOL_DIR wins), same 14-day prune.
+EMAIL_SPOOL_SUBDIR = "email"
+EMAIL_RESEND_MIN_AGE_S = 15 * 60    # a copy with NO outcome is left this long: the
+                                    # session may simply still be sending it
+EMAIL_RESEND_MAX_ATTEMPTS = 3       # gog failures before the flush stops trying
+
+
+def email_spool_dir(date=None, root=None):
+    return os.path.join(root or spool_root(), date or market_date(), EMAIL_SPOOL_SUBDIR)
+
+
+def email_spool_path(email_id, date=None, root=None):
+    return os.path.join(email_spool_dir(date, root), email_id + ".json")
+
+
+def spool_pending_emails(date=None, root=None):
+    """Write a copy of every email about to be handed to the session. Returns
+    status lines for the round report; never raises - the hand-off itself still
+    happens, a spool fault only means a failed send stays failed as before."""
+    if not _PENDING_EMAILS:
+        return []
+    try:
+        d = email_spool_dir(date, root)
+        os.makedirs(d, exist_ok=True)
+        for e in _PENDING_EMAILS:
+            path = os.path.join(d, e["id"] + ".json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(e, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        # Deliberately not "email-..." and no "fail": notify_history.py and the
+        # bots' STEP 5 read the per-channel lines, and this is not a channel.
+        return ["fallback copy: %d email(s) kept in %s (the flush job resends through gog "
+                "whatever the session reports as undelivered; nothing for the session to do)"
+                % (len(_PENDING_EMAILS), d)]
+    except Exception as e:
+        return ["WARNING: fallback copy not written (%s) - an undelivered send stays undelivered" % e]
+
+
+def unspool_email(email_id, root=None):
+    """Remove the spooled copy of one email, whatever day it was filed under.
+    Returns how many files were removed."""
+    n = 0
+    pattern = os.path.join(root or spool_root(), "*", EMAIL_SPOOL_SUBDIR, email_id + ".json")
+    for path in glob.glob(pattern):
+        try:
+            os.remove(path)
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
+def _send_outcomes(results_path=None):
+    """email_id -> [(outcome, transport), ...] from every gmail_send line."""
+    out = {}
+    try:
+        with open(results_path or _RESULTS_PATH, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if r.get("event") == "gmail_send" and r.get("email_id"):
+                    out.setdefault(r["email_id"], []).append((r.get("outcome"), r.get("transport")))
+    except OSError:
+        pass
+    return out
+
+
+def resend_spooled_emails(root=None, min_age_s=EMAIL_RESEND_MIN_AGE_S, now=None, dry_run=False):
+    """One pass over every spooled email copy, all days. Resend through gog when
+    the id has a recorded `fail` and no `ok`, or when it has no outcome at all and
+    the copy is older than min_age_s. Remove a copy whose id already has an `ok`.
+    Stop after EMAIL_RESEND_MAX_ATTEMPTS gog failures. Returns (all_ok, lines)."""
+    root = root or spool_root()
+    now = time.time() if now is None else now
+    outcomes = _send_outcomes()
+    paths = sorted(glob.glob(os.path.join(root, "*", EMAIL_SPOOL_SUBDIR, "*.json")))
+    lines, failed = [], 0
+    for path in paths:
+        eid = os.path.basename(path)[:-len(".json")]
+        seen = outcomes.get(eid, [])
+        if any(o == "ok" for o, _t in seen):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            lines.append("%s: already sent - spool copy removed" % eid)
+            continue
+        gog_fails = sum(1 for o, t in seen if o == "fail" and t == GOG_TRANSPORT)
+        if gog_fails >= EMAIL_RESEND_MAX_ATTEMPTS:
+            lines.append("%s: GAVE UP after %d gog failures - copy left in %s"
+                         % (eid, gog_fails, os.path.dirname(path)))
+            failed += 1
+            continue
+        if seen:
+            why = "recorded fail"
+        else:
+            try:
+                age = now - os.stat(path).st_mtime
+            except OSError:
+                continue
+            if age < min_age_s:
+                lines.append("%s: no outcome recorded yet (%d s old) - waiting" % (eid, age))
+                continue
+            why = "no outcome recorded after %d min" % (age // 60)
+        try:
+            with open(path, encoding="utf-8") as f:
+                email = json.load(f)
+        except Exception as e:
+            lines.append("%s: unreadable spool copy (%s) - skipped" % (eid, e))
+            failed += 1
+            continue
+        if dry_run:
+            lines.append("%s: WOULD RESEND via gog (%s) to %s: %s"
+                         % (eid, why, email.get("to"), email.get("subject")))
+            continue
+        ok, status, rec = send_via_gog(email)
+        rec["resend"] = why
+        try:
+            _append_result(rec)
+        except Exception as e:
+            lines.append("WARNING: could not record the resend of %s (%s)" % (eid, e))
+        if ok:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        else:
+            failed += 1
+        lines.append("%s (%s): %s [%s]" % (eid, email.get("to"), status, why))
+    return failed == 0, lines
+
+
 # --- selftest --------------------------------------------------------------
 
 def selftest():
@@ -823,10 +990,24 @@ def main():
         a = ap.parse_args(sys.argv[2:])
         sys.exit(record_send(a.email_id, a.outcome, a.message_id, a.error))
 
+    # The flush job's email pass, runnable by hand after a connector incident.
+    if len(sys.argv) >= 2 and sys.argv[1] == "resend-emails":
+        import argparse
+        ap = argparse.ArgumentParser(prog="notify.py resend-emails")
+        ap.add_argument("--dry-run", action="store_true",
+                        help="list what would be resent; send nothing, change nothing")
+        a = ap.parse_args(sys.argv[2:])
+        ok, lines = resend_spooled_emails(dry_run=a.dry_run)
+        print("EMAIL RESEND (gog fallback)%s:" % (" - DRY RUN" if a.dry_run else ""))
+        for line in lines or ["nothing spooled"]:
+            print("  " + line)
+        sys.exit(0 if ok else 1)
+
     if len(sys.argv) != 3:
         print("usage: NOTIFY_MODE=send|dry notify.py <fund_key> <payload.json>")
         print("       notify.py record-send <email_id> ok|fail "
               "[--message-id ID] [--error WHY]")
+        print("       notify.py resend-emails [--dry-run]")
         print("       notify.py --selftest")
         sys.exit(2)
     key, path = sys.argv[1], sys.argv[2]
@@ -878,6 +1059,10 @@ def main():
     transport = email_transport()
     if transport == "gog" and _PENDING_EMAILS:
         results.extend(flush_pending_emails(send_records))
+    elif _PENDING_EMAILS:
+        # Session transport: the session gets one attempt; this copy is what the
+        # flush job resends through gog if that attempt is recorded as fail.
+        results.extend(spool_pending_emails())
     try:
         os.remove(path)
         results.append("payload file removed (the round's email and LINE content is "
