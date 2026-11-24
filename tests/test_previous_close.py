@@ -25,6 +25,9 @@ import pytest
 
 from stock_agent.data import market
 
+# conftest stubs market._bar_previous_close for every test; keep the real one for the split-day test
+_REAL_BAR_PREVIOUS_CLOSE = market._bar_previous_close
+
 ET = "America/New_York"
 THU, FRI, MON = "2026-10-15", "2026-10-16", "2026-10-19"
 THU_CLOSE, FRI_CLOSE, MON_PRICE = 142.17, 127.21, 120.66
@@ -228,3 +231,40 @@ def test_pins_from_an_old_file_are_rechecked(monkeypatch, tmp_path):
     (tmp_path / "pins.json").write_text(json.dumps({"day": day, "pins": {"CLS": 304.61}}))
     monkeypatch.setattr(market, "_bar_previous_close", lambda t: 269.01)
     assert market.pinned_previous_close("CLS", 304.61) == 269.01
+
+
+# --- 2026-11-23: a split date's daily bar is a NaN placeholder (SNDK 8-for-1, Nov 20) ---
+# Yahoo already restates earlier closes (Nov 19 = 755.16 / 8 = 94.39), so nothing needs
+# dividing; the bug was dropna() erasing the split date, which made Nov 19 look like the
+# previous session on Mon Nov 23 (true previous close 79.24).
+PRE_SPLIT, SPLIT_DAY, AFTER_SPLIT = "2026-11-19", "2026-11-20", "2026-11-23"
+
+
+def _split_week_yahoo(monkeypatch, fast_info=None):
+    hist = _closes([PRE_SPLIT, SPLIT_DAY, AFTER_SPLIT], [94.39, float("nan"), 87.71])
+    monkeypatch.setattr(market, "_finnhub_quote", lambda _t: None)
+    monkeypatch.setattr(market, "_et_date", lambda: date(2026, 11, 23))
+    ticker = FakeTicker(hist, fast_info=fast_info)
+    monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+
+
+def test_nan_split_day_bar_is_unknown_not_the_session_before(monkeypatch):
+    _split_week_yahoo(monkeypatch)
+    assert _REAL_BAR_PREVIOUS_CLOSE("SNDK") is None
+
+
+def test_get_quote_does_not_serve_the_pre_split_close_as_previous_close(monkeypatch):
+    empty = FakeFastInfo()
+    empty._VALUES = {}
+    _split_week_yahoo(monkeypatch, fast_info=empty)
+    q = market.get_quote("SNDK")
+    assert q.price == 87.71
+    assert q.previous_close is None  # unknown beats 94.39
+
+
+def test_bar_previous_close_still_answers_for_ordinary_sessions(monkeypatch):
+    hist = _closes([THU, FRI, MON], [THU_CLOSE, FRI_CLOSE, MON_PRICE])
+    monkeypatch.setattr(market, "_et_date", lambda: MONDAY)
+    ticker = FakeTicker(hist)
+    monkeypatch.setattr(market, "_yf", lambda: type("yf", (), {"Ticker": staticmethod(lambda _t: ticker)}))
+    assert _REAL_BAR_PREVIOUS_CLOSE("CBRS") == FRI_CLOSE
