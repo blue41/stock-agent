@@ -186,6 +186,16 @@ def get_quote(ticker: str) -> Quote:
         # session to skip (see _bar_previous_close)
         prev_close = _close_before(hist["Close"], _et_date())
         as_of = closes.index[-1].to_pydatetime()
+        # Yahoo's daily bars after a split can be NaN for sessions that already happened
+        # (SNDK: Nov 20, 23 and 24 all NaN), and dropna() then leaves a weeks-old close as the
+        # "last" one: SNDK was marked at 94.39 (Nov 19) from Nov 24's close until Nov 25's first
+        # bar. When the newest valid bar is older than the previous weekday, ask the chart API
+        # for the last regular-session trade and take it if it is newer than that bar.
+        last_bar = closes.index[-1].date()
+        if last_bar < _prev_weekday(_et_date()):
+            fresh = _chart_last_trade(ticker)
+            if fresh is not None and fresh[1].date() > last_bar:
+                price, as_of = fresh
 
     if price is None or prev_close is None:
         # fast_info keys are camelCase ("lastPrice", not "last_price"):
@@ -299,6 +309,33 @@ def _chart_previous_close(ticker: str, today: date) -> float | None:
             return None
         v = _as_float(result["meta"].get("chartPreviousClose"))
         return v if v is not None and math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _chart_last_trade(ticker: str) -> tuple[float, datetime] | None:
+    """(price, time) of the last regular-session trade, from Yahoo's chart meta, or None.
+
+    ``regularMarketPrice`` is the live price in session and the last regular close outside it,
+    and ``regularMarketTime`` dates it, so the caller can tell a fresh answer from a stale one.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
+        "?range=5d&interval=1d"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            meta = json.load(r)["chart"]["result"][0]["meta"]
+        price = _as_float(meta.get("regularMarketPrice"))
+        when = meta.get("regularMarketTime")
+        if price is None or not math.isfinite(price) or price <= 0 or not when:
+            return None
+        return price, datetime.fromtimestamp(int(when), MARKET_TZ)
     except Exception:
         return None
 
