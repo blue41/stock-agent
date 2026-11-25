@@ -21,6 +21,9 @@ def _isolate_day_baseline_pin(tmp_path, monkeypatch):
     monkeypatch.setattr(market, "_PIN_DAY", None)
     # 2026-10-23: pins now come from the daily bar (Yahoo); tests never hit the network for it
     monkeypatch.setattr(market, "_bar_previous_close", lambda t: None)
+    # history gap fill asks Nasdaq; tests never hit the network for it
+    monkeypatch.setattr(market, "_nasdaq_closes", lambda t, s, e: {})
+    monkeypatch.setattr(market, "_NON_SESSIONS", set())
     market._PIN_UNVERIFIED.clear()
 
 

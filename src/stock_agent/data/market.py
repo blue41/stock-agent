@@ -428,59 +428,78 @@ def get_history(ticker: str, start: date, end: date):
         raise MarketDataError(
             f"No historical data for '{ticker}' in {start}..{end}."
         )
-    return _fill_split_day_closes(ticker, df)
+    return _fill_missing_closes(ticker, df, end)
 
 
-def _split_day_close(ticker: str, day: date) -> float | None:
-    """The official close of ``day``, for a split date whose daily bar has no close.
+_NON_SESSIONS: set[tuple[str, date]] = set()  # (ticker, weekday) with no session (holiday)
 
-    Yahoo's bar for a split date is a placeholder (Close=NaN, Volume=0, Stock Splits>0).
-    The chart meta ``chartPreviousClose`` is the close before the first bar of the range,
-    so a range that starts the day AFTER ``day`` answers with ``day``'s own close
-    (SNDK Nov 20 2026: 79.24; a range starting on Nov 20 gives Nov 19's 94.39).
-    None when no later session has a bar yet or the call fails.
-    """
+
+def _nasdaq_closes(ticker: str, start: date, end: date) -> dict[date, float]:
+    """Official daily closes (split-adjusted) from Nasdaq's public history API; {} on failure."""
     import json
     import urllib.parse
     import urllib.request
+
+    for asset in ("stocks", "etf"):
+        url = (
+            f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(ticker)}/historical"
+            f"?assetclass={asset}&fromdate={start.isoformat()}&todate={end.isoformat()}"
+            f"&limit={(end - start).days + 1}"
+        )
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                rows = json.load(r)["data"]["tradesTable"]["rows"]
+            out = {}
+            for row in rows:
+                v = _as_float(str(row["close"]).replace("$", "").replace(",", ""))
+                if v is not None and math.isfinite(v) and v > 0:
+                    out[datetime.strptime(row["date"], "%m/%d/%Y").date()] = v
+        except Exception:
+            continue
+        if out:
+            return out
+    return {}
+
+
+def _fill_missing_closes(ticker: str, df, end: date):
+    """``df`` with the Close of every NaN or absent past weekday taken from Nasdaq.
+
+    Yahoo's daily bars after SNDK's 8-for-1 were NaN (Nov 20) or missing (Nov 23, 24), so
+    every ``dropna()`` priced those days at an older close. Today is never filled (its bar is
+    live). If Nasdaq cannot answer, the gap stays and callers behave as before.
+    """
     from datetime import timedelta
 
-    first = datetime.combine(day + timedelta(days=1), dtime.min, tzinfo=MARKET_TZ)
-    url = (
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}"
-        f"?period1={int(first.timestamp())}&period2={int((first + timedelta(days=7)).timestamp())}"
-        "&interval=1d"
-    )
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            result = json.load(r)["chart"]["result"][0]
-        if not result.get("timestamp"):
-            return None
-        return _as_float(result["meta"].get("chartPreviousClose"))
-    except Exception:
-        return None
-
-
-def _fill_split_day_closes(ticker: str, df):
-    """``df`` with each split-date placeholder's NaN Close replaced by the real close.
-
-    Without it every ``dropna()`` over the history erases the split date and prices it at the
-    pre-split session's close (SNDK Nov 20-22 2026: 94.39, true 79.24). Only a bar that says it
-    is a split date is touched, so a rate-limit NaN is still just missing; if the real close
-    cannot be fetched the NaN stays and callers behave as before.
-    """
-    if df is None or df.empty or "Stock Splits" not in df.columns:
+    if df is None or df.empty or any(c in ticker for c in ".^="):  # US listings only
         return df
-    bad = df.index[df["Close"].isna() & (df["Stock Splits"] > 0)]
-    if len(bad) == 0:
+    have = {ts.date(): ts for ts in df.index}
+    today = _et_date()
+    day, last = min(have), min(end, today - timedelta(days=1))
+    gaps = []
+    while day <= last:
+        if day.weekday() < 5 and (ticker, day) not in _NON_SESSIONS:
+            if day not in have or math.isnan(df.loc[have[day], "Close"]):
+                gaps.append(day)
+        day += timedelta(days=1)
+    if not gaps:
         return df
+    # a week either side, so rows around an absent day show it was a holiday
+    official = _nasdaq_closes(ticker, gaps[0] - timedelta(days=7), min(today, last + timedelta(days=7)))
+    if not official:
+        return df
+    import pandas as pd
+
     df = df.copy()
-    for ts in bad:
-        value = _split_day_close(ticker, ts.date() if hasattr(ts, "date") else ts)
-        if value is not None:
-            df.loc[ts, "Close"] = value
-    return df
+    for day in gaps:
+        if day in official:
+            ts = have.get(day, pd.Timestamp(day, tz=df.index.tz))
+            df.loc[ts, "Close"] = official[day]
+        elif day not in have and min(official) < day < max(official):
+            _NON_SESSIONS.add((ticker, day))
+    return df.sort_index()
 
 
 def close_price_on_or_before(ticker: str, day: date) -> float | None:
@@ -495,7 +514,7 @@ def close_price_on_or_before(ticker: str, day: date) -> float | None:
         return None
     if df.empty:
         return None
-    closes = _fill_split_day_closes(ticker, df)["Close"].dropna()
+    closes = _fill_missing_closes(ticker, df, day)["Close"].dropna()
     return _as_float(closes.iloc[-1]) if not closes.empty else None
 
 
