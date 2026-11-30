@@ -23,10 +23,52 @@ MARKET_TZ = ZoneInfo("America/New_York")
 _ET = MARKET_TZ  # backwards-compatible alias
 
 
+# NYSE full-day closures and 1:00 PM ET early closes, 2026-2027.
+# Source: NYSE "Holidays & Trading Hours" (https://www.nyse.com/markets/hours-calendars).
+# Hardcoded because no exchange-calendar package is a dependency; years outside
+# this table fall back to plain Mon-Fri hours, so extend it before 2028.
+_NYSE_HOLIDAYS = frozenset(
+    {
+        date(2026, 1, 1),    # New Year's Day
+        date(2026, 1, 19),   # Martin Luther King Jr. Day
+        date(2026, 2, 16),   # Washington's Birthday
+        date(2026, 4, 3),    # Good Friday
+        date(2026, 5, 25),   # Memorial Day
+        date(2026, 6, 19),   # Juneteenth
+        date(2026, 7, 3),    # Independence Day (observed)
+        date(2026, 9, 7),    # Labor Day
+        date(2026, 11, 26),  # Thanksgiving
+        date(2026, 12, 25),  # Christmas
+        date(2027, 1, 1),    # New Year's Day
+        date(2027, 1, 18),   # Martin Luther King Jr. Day
+        date(2027, 2, 15),   # Washington's Birthday
+        date(2027, 3, 26),   # Good Friday
+        date(2027, 5, 31),   # Memorial Day
+        date(2027, 6, 18),   # Juneteenth (observed)
+        date(2027, 7, 5),    # Independence Day (observed)
+        date(2027, 9, 6),    # Labor Day
+        date(2027, 11, 25),  # Thanksgiving
+        date(2027, 12, 24),  # Christmas (observed)
+    }
+)
+_NYSE_EARLY_CLOSES = frozenset(
+    {
+        date(2026, 11, 27),  # day after Thanksgiving
+        date(2026, 12, 24),  # Christmas Eve
+        date(2027, 11, 26),  # day after Thanksgiving
+    }
+)
+_EARLY_CLOSE = dtime(13, 0)
+
+
 def is_us_market_open(now: datetime | None = None) -> bool:
-    """Mon-Fri 9:30-16:00 ET. (Does not account for exchange holidays.)"""
+    """Mon-Fri 9:30-16:00 ET, minus NYSE holidays; 13:00 close on early-close days."""
     now = (now or datetime.now(MARKET_TZ)).astimezone(MARKET_TZ)
-    return now.weekday() < 5 and dtime(9, 30) <= now.time() < dtime(16, 0)
+    day = now.date()
+    if now.weekday() >= 5 or day in _NYSE_HOLIDAYS:
+        return False
+    close = _EARLY_CLOSE if day in _NYSE_EARLY_CLOSES else dtime(16, 0)
+    return dtime(9, 30) <= now.time() < close
 
 
 class MarketDataError(RuntimeError):
