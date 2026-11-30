@@ -8,15 +8,23 @@ touches a real brokerage, and it is a simulation/education feature, not advice.
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Config, load_config
-from ..data.market import MarketDataError, get_quote
-from ..db.models import PendingOrder, Portfolio, TradeSide
+from ..data.market import MARKET_TZ, MarketDataError, get_quote
+from ..db.models import JournalEntry, PendingOrder, Portfolio, TradeSide
 from ..portfolio import service
 from .analyst import AIUnavailableError, build_snapshot
+from .summarizer import SKIPPED as NO_SUMMARY
+from .usage import RoundUsage
+
+log = logging.getLogger("stock_agent.trader")
 
 DEFAULT_WATCHLIST = ["AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "SPY"]
 
@@ -66,7 +74,23 @@ RESEARCH_SYSTEM = (
 )
 
 
-def _research_news(client, config: Config, tickers: list[str]) -> str | None:
+def _cached_system(prompt: str) -> list[dict]:
+    """A fixed system prompt as one block with a prompt-cache breakpoint. It
+    covers the tools and system prompt only, never the per-round user message.
+
+    1h TTL because rounds are ~15 min apart, past the 5-minute default. A
+    prefix below the model's minimum cacheable length is silently not cached;
+    the usage record's cache token counts show what happened.
+    """
+    return [
+        {"type": "text", "text": prompt,
+         "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+    ]
+
+
+def _research_news(
+    client, config: Config, tickers: list[str], usage: RoundUsage | None = None
+) -> str | None:
     """Phase 1: Claude searches the web for current news on the fund's tickers.
 
     Separate call from the decision phase because search results carry
@@ -84,13 +108,15 @@ def _research_news(client, config: Config, tickers: list[str]) -> str | None:
         messages = [{"role": "user", "content": prompt}]
         for _ in range(4):  # allow a few pause_turn continuations
             resp = client.messages.create(
-                model=config.model,
+                model=config.ai_research_model,
                 max_tokens=4000,
                 thinking={"type": "adaptive"},
-                system=RESEARCH_SYSTEM,
+                system=_cached_system(RESEARCH_SYSTEM),
                 tools=[{"type": "web_search_20260209", "name": "web_search", "max_uses": 6}],
                 messages=messages,
             )
+            if usage is not None:
+                usage.add("research", config.ai_research_model, resp)
             if resp.stop_reason != "pause_turn":
                 break
             messages = [
@@ -218,14 +244,168 @@ def _fund_prompt(portfolio: Portfolio, watchlist: list[str]) -> str:
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------- #
+# Idle-round skip: no Claude call when nothing has happened since the last one
+# --------------------------------------------------------------------------- #
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _quote_prices(tickers: list[str], now: datetime) -> dict[str, float]:
+    """Current price per ticker. A ticker with no usable price is left out,
+    which makes the idle check run the round rather than skip it."""
+    prices: dict[str, float] = {}
+    for ticker in tickers:
+        try:
+            quote = get_quote(ticker)
+            price = float(quote.price)
+        except Exception:
+            continue
+        if not math.isfinite(price) or price <= 0:
+            continue
+        as_of = quote.as_of
+        # During the session, a price dated before today is stale: an unchanged
+        # old close must not pass for "no move".
+        if as_of is not None and is_us_market_open(now):
+            if as_of.tzinfo is not None:
+                as_of = as_of.astimezone(MARKET_TZ)
+            if as_of.date() < now.astimezone(MARKET_TZ).date():
+                continue
+        prices[ticker] = price
+    return prices
+
+
+def _headline_lines(headlines: str | None) -> list[str]:
+    return headlines.splitlines()[1:] if headlines else []  # [0] is the heading
+
+
+def _last_decision(session: Session, portfolio: Portfolio) -> dict | None:
+    """``idle_ref`` of this fund's latest round that Claude actually decided.
+    Skipped and failed rounds carry none, so slow drift accumulates against the
+    last real decision instead of resetting every round."""
+    if portfolio.account is None:
+        return None
+    payloads = session.scalars(
+        select(JournalEntry.payload)
+        .where(
+            JournalEntry.account_id == portfolio.account.id,
+            JournalEntry.kind == "ai_round",
+        )
+        .order_by(JournalEntry.created_at.desc(), JournalEntry.id.desc())
+        .limit(500)
+    )
+    for payload in payloads:
+        ref = (payload or {}).get("idle_ref")
+        if ref and ref.get("portfolio_id") == portfolio.id:
+            return ref
+    return None
+
+
+def _idle_check(
+    ref: dict | None,
+    tickers: list[str],
+    prices: dict[str, float],
+    headlines: str | None,
+    threshold_pct: float,
+    now: datetime,
+) -> tuple[bool, str, dict]:
+    """(skip?, why, detail). Skips only when every check can be made and passes.
+
+    Fresh news: the only cheap source here is the optional Bright Data helper.
+    Without BRIGHTDATA_API_TOKEN (or if it fails) ``headlines`` is None, and the
+    skip rests on the price-move and first-round-of-day rules alone.
+    """
+    if ref is None:
+        return False, "no earlier AI decision to compare against", {}
+    ref_at = datetime.fromisoformat(ref["at"])
+    if ref_at.astimezone(MARKET_TZ).date() != now.astimezone(MARKET_TZ).date():
+        return False, "first round of the trading day", {}
+    # A pre-market run must not stand in for the session's first round.
+    if is_us_market_open(now) and not is_us_market_open(ref_at):
+        return False, "first round of the trading session", {}
+
+    ref_prices = ref.get("prices") or {}
+    unknown = [t for t in tickers if t not in prices or not ref_prices.get(t)]
+    if unknown:
+        return False, f"cannot compare prices for {', '.join(unknown)}", {}
+    moves = {t: round((prices[t] / ref_prices[t] - 1) * 100, 2) for t in tickers}
+    moved = [t for t in tickers if abs(prices[t] / ref_prices[t] - 1) * 100 > threshold_pct]
+    detail = {
+        "threshold_pct": threshold_pct,
+        "reference_at": ref["at"],
+        "moves_pct": moves,
+        "news_checked": headlines is not None,
+    }
+    if moved:
+        listed = ", ".join(f"{t} {moves[t]:+.2f}%" for t in moved)
+        return False, f"moved more than {threshold_pct:g}%: {listed}", detail
+    fresh = set(_headline_lines(headlines)) - set(ref.get("headlines") or [])
+    if fresh:
+        return False, f"{len(fresh)} new headline(s)", detail
+
+    checked = ", ".join(f"{t} {m:+.2f}%" for t, m in moves.items())
+    news = "no new headlines" if headlines is not None else "news not checked (no headline source)"
+    why = (
+        f"no held or watchlist price moved more than {threshold_pct:g}% since the "
+        f"AI decision at {ref_at.astimezone(MARKET_TZ):%H:%M ET} ({checked}); {news}"
+    )
+    return True, why, detail
+
+
+def _skip_round(session: Session, portfolio: Portfolio, why: str, detail: dict) -> dict:
+    summary = f"Skipped (idle), no Claude call: {why}."
+    held_note = ExecutedDecision("HOLD", "", 0, "Idle round: holding.", False)
+    result = {
+        "summary": summary,
+        "research": None,
+        "decisions": [vars(held_note)],
+        "skipped": True,
+        "skip": detail,
+        "usage": RoundUsage().summary("skipped"),
+    }
+    log.info("AI round skipped for %s: %s", portfolio.name, why)
+    _journal_round(session, portfolio, result)
+    return result
+
+
+def _journal_failed_round(
+    session: Session, portfolio: Portfolio, usage: RoundUsage, exc: Exception
+) -> None:
+    """A round that died after a billed call still leaves its cost on record.
+    Commits, because the caller's session rolls back when the error propagates.
+    Only used before any order is placed. Never masks the original error."""
+    if portfolio.account is None or not usage.calls:
+        return
+    try:
+        entry = service.add_journal_entry(
+            session,
+            portfolio.account,
+            f"The round failed before any order was placed: {exc}",
+            kind="ai_round",
+            title="AI trading round — failed",
+            payload={"summary": "Round failed.", "research": None, "decisions": [],
+                     "usage": usage.summary("failed")},
+        )
+        entry.summary = dict(NO_SUMMARY)
+        session.commit()
+    except Exception as log_exc:  # pragma: no cover - best effort
+        log.warning("could not record the failed round's usage: %s", log_exc)
+
+
 def run_ai_trader(
     session: Session,
     portfolio: Portfolio,
     *,
     watchlist: list[str] | None = None,
     config: Config | None = None,
+    skip_idle: bool = False,
 ) -> dict:
-    """One AI trading round: ask Claude for decisions and execute them."""
+    """One AI trading round: ask Claude for decisions and execute them.
+
+    ``skip_idle`` (the auto-trade loop) records a HOLD without calling Claude
+    when nothing has happened since the fund's last decision; see _idle_check.
+    A round someone asks for explicitly always runs.
+    """
     config = config or load_config()
     if not config.ai_enabled:
         raise AIUnavailableError(
@@ -237,34 +417,51 @@ def run_ai_trader(
         raise AIUnavailableError("anthropic SDK not installed. Run: pip install -e .") from exc
 
     watchlist = [t.strip().upper() for t in (watchlist or DEFAULT_WATCHLIST) if t.strip()]
-    client = Anthropic(api_key=config.anthropic_api_key)
-
-    # Phase 1 (best-effort): current news via web search + optional Bright Data.
     held = [p.ticker for p in service.positions(portfolio)]
     research_tickers = list(dict.fromkeys(held + watchlist))
-    research = _research_news(client, config, research_tickers)
+    started = _now()
+    prices = _quote_prices(research_tickers, started)
     headlines = _brightdata_headlines(research_tickers)
 
-    # Phase 2: structured decisions grounded in state + snapshots + research.
-    prompt = _fund_prompt(portfolio, watchlist)
-    for extra, label in ((research, "Current market research (web search)"),
-                         (headlines, None)):
-        if extra:
-            prompt += f"\n\n{label + ':' if label else ''}\n{extra}"
-    with client.messages.stream(
-        model=config.model,
-        max_tokens=16000,
-        thinking={"type": "adaptive"},
-        system=TRADER_SYSTEM,
-        output_config={"format": {"type": "json_schema", "schema": DECISION_SCHEMA}},
-        messages=[{"role": "user", "content": prompt}],
-    ) as stream:
-        message = stream.get_final_message()
+    if skip_idle and config.ai_idle_skip_pct > 0:
+        skip, why, detail = _idle_check(
+            _last_decision(session, portfolio), research_tickers, prices,
+            headlines, config.ai_idle_skip_pct, started,
+        )
+        if skip:
+            return _skip_round(session, portfolio, why, detail)
+        log.info("AI round runs for %s: %s", portfolio.name, why)
 
-    import json
+    client = Anthropic(api_key=config.anthropic_api_key)
+    usage = RoundUsage()
+    try:
+        # Phase 1 (best-effort): current news via web search.
+        research = _research_news(client, config, research_tickers, usage)
 
-    text = next((b.text for b in message.content if b.type == "text"), "{}")
-    plan = json.loads(text)
+        # Phase 2: structured decisions grounded in state + snapshots + research.
+        prompt = _fund_prompt(portfolio, watchlist)
+        for extra, label in ((research, "Current market research (web search)"),
+                             (headlines, None)):
+            if extra:
+                prompt += f"\n\n{label + ':' if label else ''}\n{extra}"
+        with client.messages.stream(
+            model=config.model,
+            max_tokens=16000,
+            thinking={"type": "adaptive"},
+            system=_cached_system(TRADER_SYSTEM),
+            output_config={"format": {"type": "json_schema", "schema": DECISION_SCHEMA}},
+            messages=[{"role": "user", "content": prompt}],
+        ) as stream:
+            message = stream.get_final_message()
+        usage.add("decision", config.model, message)
+
+        import json
+
+        text = next((b.text for b in message.content if b.type == "text"), "{}")
+        plan = json.loads(text)
+    except Exception as exc:
+        _journal_failed_round(session, portfolio, usage, exc)
+        raise
 
     results: list[ExecutedDecision] = []
     for d in plan.get("decisions", []):
@@ -299,7 +496,19 @@ def run_ai_trader(
         "summary": plan.get("summary", ""),
         "research": research,
         "decisions": [vars(r) for r in results],
+        "usage": usage.summary("ran"),
+        # What the next idle check compares against.
+        "idle_ref": {
+            "portfolio_id": portfolio.id,
+            "at": started.isoformat(),
+            "prices": prices,
+            "headlines": _headline_lines(headlines),
+        },
     }
+    log.info(
+        "AI round usage for %s: %s", portfolio.name,
+        {k: v for k, v in result["usage"].items() if k != "calls"},
+    )
     _journal_round(session, portfolio, result)
     return result
 
@@ -323,15 +532,24 @@ def _journal_round(session: Session, portfolio: Portfolio, result: dict) -> None
                 else "  [queued for the open]" if d.get("queued") else ""
             )
             qty = f" {d['quantity']:g}" if d["quantity"] else ""
-            lines.append(f"{mark} {d['action']}{qty} {d['ticker']}{px} — {d['rationale']}{err}")
+            ticker = f" {d['ticker']}" if d["ticker"] else ""
+            lines.append(f"{mark} {d['action']}{qty}{ticker}{px} — {d['rationale']}{err}")
     if result.get("research"):
         lines += ["", "— Research used —", result["research"]]
-    service.add_journal_entry(
+    if result.get("skipped"):
+        title = "AI trading round — skipped (idle), HOLD"
+    else:
+        title = f"AI trading round — {executed} trade(s) executed" + (
+            f", {queued} queued" if queued else ""
+        )
+    entry = service.add_journal_entry(
         session,
         account,
         "\n".join(lines),
         kind="ai_round",
-        title=f"AI trading round — {executed} trade(s) executed"
-        + (f", {queued} queued" if queued else ""),
+        title=title,
         payload=result,
     )
+    if result.get("skipped"):
+        # Never spend a summarizer call on a round that was skipped to save one.
+        entry.summary = dict(NO_SUMMARY)

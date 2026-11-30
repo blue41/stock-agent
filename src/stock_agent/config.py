@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
@@ -17,6 +18,11 @@ except Exception:  # pragma: no cover - best effort
 
 # Default Claude model for all AI features (override via STOCK_AGENT_MODEL).
 DEFAULT_MODEL = "claude-sonnet-5"
+# The AI trader's web-search research call (STOCK_AGENT_AI_RESEARCH_MODEL);
+# its trade decision uses STOCK_AGENT_MODEL.
+DEFAULT_RESEARCH_MODEL = "claude-sonnet-5"
+# Auto-trade rounds are skipped unless a price moved more than this (percent).
+DEFAULT_IDLE_SKIP_PCT = 2.0
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,9 @@ class Config:
     # AI account), which is the historical behaviour. A value that does not
     # resolve disarms the loop rather than falling back to the default fund.
     ai_fund: str | None = None
+    ai_research_model: str = DEFAULT_RESEARCH_MODEL
+    # Idle-round skip threshold for the built-in auto-trade loop; 0 = never skip.
+    ai_idle_skip_pct: float = DEFAULT_IDLE_SKIP_PCT
 
     @property
     def db_url(self) -> str:
@@ -91,6 +100,21 @@ def _parse_interval(raw: str) -> tuple[int, int] | None:
         return None
 
 
+def _parse_idle_skip_pct(raw: str) -> float:
+    """'2' → 2.0; '0' / 'off' / negative → 0.0 (never skip); blank or
+    unreadable → the default."""
+    raw = raw.strip().lower()
+    if raw == "off":
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_IDLE_SKIP_PCT
+    if not math.isfinite(value):
+        return DEFAULT_IDLE_SKIP_PCT
+    return max(value, 0.0)
+
+
 def load_config() -> Config:
     return Config(
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
@@ -104,4 +128,6 @@ def load_config() -> Config:
         show_ai_panel=os.getenv("STOCK_AGENT_AI_PANEL", "0") in ("1", "true", "yes"),
         timezone=os.getenv("STOCK_AGENT_TZ") or None,
         ai_fund=os.getenv("STOCK_AGENT_AI_FUND") or None,
+        ai_research_model=os.getenv("STOCK_AGENT_AI_RESEARCH_MODEL") or DEFAULT_RESEARCH_MODEL,
+        ai_idle_skip_pct=_parse_idle_skip_pct(os.getenv("STOCK_AGENT_AI_IDLE_SKIP_PCT", "")),
     )
