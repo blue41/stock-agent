@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import typer
 from rich.console import Console
@@ -463,6 +463,31 @@ def projections_list(
             escape(p.get("summary") or ""),
         )
     console.print(table)
+
+
+@app.command("ai-usage")
+def ai_usage(
+    days: int = typer.Option(None, "--days", min=1, help="Only the last N days (default: all)."),
+):
+    """AI trader tokens and estimated cost, summed over recorded rounds."""
+    from .ai.usage import usage_totals
+
+    init_engine()
+    since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+    with get_session() as s:
+        t = usage_totals(s, since=since)
+    console.print(
+        f"Rounds: {t['rounds']} ({t['ran']} ran, {t['skipped']} skipped, {t['failed']} failed)"
+    )
+    console.print(
+        f"Tokens: {t['input_tokens']:,} input, {t['output_tokens']:,} output, "
+        f"{t['cache_read_input_tokens']:,} cache read, "
+        f"{t['cache_creation_input_tokens']:,} cache write"
+    )
+    console.print(f"Web searches: {t['web_search_requests']:,}")
+    console.print(f"Estimated cost: ${t['est_usd']:,.4f} (list prices)")
+    if t["unpriced_rounds"]:
+        console.print(f"{t['unpriced_rounds']} round(s) used an unpriced model and add $0 above.")
 
 
 @app.command("ai-funds")

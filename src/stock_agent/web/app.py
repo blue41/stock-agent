@@ -108,7 +108,7 @@ def _run_ai_round(fund: str | None = None) -> tuple[str | None, dict]:
 
     with get_session() as s:
         acct, p = _resolve_ai(s, fund)
-        return _scorecard_key(acct.name), run_ai_trader(s, p)
+        return _scorecard_key(acct.name), run_ai_trader(s, p, skip_idle=True)
 
 
 async def _autotrade_loop(

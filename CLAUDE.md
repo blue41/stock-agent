@@ -115,7 +115,11 @@ entirely (trusted local DB access).
 
 ### AI integration rules
 
-- All Claude calls use `config.model` (default `claude-sonnet-5`), streaming
+- The trader's research call uses `config.ai_research_model`; its fixed system
+  prompts carry `cache_control`; each round's tokens and estimated USD are on
+  the journal entry (`payload.usage`, `ai/usage.py`, `stock-agent ai-usage`).
+  The auto-trade loop (only) skips idle rounds (`trader._idle_check`).
+- All other Claude calls use `config.model` (default `claude-sonnet-5`), streaming
   with `stream.get_final_message()`, adaptive thinking, and structured outputs
   (`output_config` json_schema) where a machine-readable result is needed
   (trader decisions, journal digests).
@@ -162,6 +166,8 @@ through `POST /api/trade` with the per-account token.
 built-in auto-trade) · `STOCK_AGENT_AI_FUND` (which AI fund that loop trades —
 scorecard key, account name or portfolio name; unset = the default AI fund,
 unresolvable = loop stays off) · `STOCK_AGENT_AI_MARKET_HOURS_ONLY` ·
+`STOCK_AGENT_AI_RESEARCH_MODEL` (default `claude-sonnet-5`) ·
+`STOCK_AGENT_AI_IDLE_SKIP_PCT` (default 2, 0 = never skip) ·
 `STOCK_AGENT_AI_PANEL` · `FINNHUB_API_KEY` (real-time US quotes + stream) ·
 `BRIGHTDATA_API_TOKEN`/`BRIGHTDATA_SERP_ZONE` (extra news source — unverified
 against a live token).
