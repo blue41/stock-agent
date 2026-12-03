@@ -49,8 +49,8 @@ import memfile
 
 START = "<!-- LESSONS LEARNED START -->"
 END = "<!-- LESSONS LEARNED END -->"
-MAX_BYTES = 50000                     # default cap: steady / cruise / bold / rocket
-MAX_BYTES_BY_FUND = {}  # 2026-10-15: all five at the default since the AI Fund memory was split out of the platform file
+MAX_BYTES = 50000                     # default cap: ai / steady / cruise / bold (rocket overrides below)
+MAX_BYTES_BY_FUND = {"rocket": 100000}  # 2026-12-02 Ian raised Rocket's cap (file hit 49,545/50,000); others stay at the default
 
 
 def cap_for(fund):

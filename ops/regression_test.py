@@ -315,7 +315,7 @@ for k, (task, portfolio, account, memfile, model) in sorted(FUNDS.items()):
           _starts == 1 and _ends == 1,
           "%d bytes" % size if (_starts == 1 and _ends == 1)
           else "%d bytes; %d start / %d end delimiter lines" % (size, _starts, _ends))
-    _cap = 50000   # all five since the 2026-10-15 split of the AI Fund memory file
+    _cap = 100000 if k == "rocket" else 50000   # rocket raised 2026-12-02; others unchanged
     if size > _cap:
         warn("%s memory file over MEMORY_FILE_MAX_BYTES (%d)" % (k, _cap), "%d bytes" % size)
     try:

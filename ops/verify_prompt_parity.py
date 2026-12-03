@@ -10,6 +10,8 @@ exception as PASS only where it is expected, so real drift cannot hide behind
 Exit 1 on any drift.
 """
 import glob, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import memwrite as _memwrite
 
 SCHED = glob.glob(os.path.expanduser("~/Documents/Documents*-*Mac/Claude/Scheduled"))[0]
 FUNDS = {"ai-trading": "ai", "ai-trading-steady": "steady", "ai-trading-cruise": "cruise",
@@ -31,7 +33,8 @@ CHECKS = [
     ("history.py escape hatch",      lambda t, k: ("history.py %s " % k) in t, None),
     ("never-skip-a-check rule",      lambda t, k: "NEVER let a thin digest" in t, None),
     ("connector output discipline",  lambda t, k: "CONNECTOR OUTPUT DISCIPLINE" in t, None),
-    ("MEMORY_FILE_MAX_BYTES 50000",  lambda t, k: "MEMORY_FILE_MAX_BYTES: 50000" in t, None),
+    # expected cap comes from memwrite.cap_for() (rocket 100000, others 50000) so it can't drift from the code
+    ("MEMORY_FILE_MAX_BYTES per fund", lambda t, k: ("MEMORY_FILE_MAX_BYTES: %d." % _memwrite.cap_for(k)) in t, None),
     ("retro --tldr args",            lambda t, k: "--tldr 12" in t, None),
     # 2026-09-24: the email fallback SENDS via Gmail (drafts sat unsent Sep 22-23),
     # and only when notify.py confirms Mail did not deliver.
