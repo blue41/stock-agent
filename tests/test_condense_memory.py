@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 
 OPS = Path(__file__).resolve().parents[1] / "ops"
-CAP = 50_000
+CAP = 50_000          # the default fund cap; the trim tests run as a 50k fund (steady), not Rocket
+FUND = "steady"
 TODAY = datetime.date.today().isoformat()
 LESSONS = "<!-- LESSONS LEARNED START -->\n- size starters small\n<!-- LESSONS LEARNED END -->"
 NOTES = "<!-- OPERATING NOTES START -->\n- [%s] quote of record is the platform\n<!-- OPERATING NOTES END -->" % TODAY
@@ -56,12 +57,24 @@ def condense(tmp_path, monkeypatch):
 
     def run(text, *extra):
         path.write_text(text, encoding="utf-8")
-        monkeypatch.setattr(sys, "argv", ["condense_memory.py", "rocket", "--days", "3",
+        monkeypatch.setattr(sys, "argv", ["condense_memory.py", FUND, "--days", "3",
                                           "--per-ticker", "1", *extra])
         cm.main()
         return path.read_text(encoding="utf-8")
 
     return run, path, tmp_path
+
+
+def test_fund_caps_rocket_100k_others_50k():
+    spec = importlib.util.spec_from_file_location("memwrite_under_test", OPS / "memwrite.py")
+    mw = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(OPS))
+    try:
+        spec.loader.exec_module(mw)
+    finally:
+        sys.path.remove(str(OPS))
+    assert mw.cap_for("rocket") == 100_000
+    assert {mw.cap_for(f) for f in ("ai", "steady", "cruise", "bold")} == {CAP}
 
 
 def test_over_cap_file_with_nothing_old_to_drop_ends_under_the_cap(condense):
