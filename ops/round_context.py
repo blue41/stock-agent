@@ -115,6 +115,40 @@ def day_pl_adjustment(trades_today, prev_close_by_ticker):
     return adj, parts
 
 
+# --- CASH CEILING (2026-12-04, draft) --------------------------------------------
+# Rocket sat at ~47% cash and Cruise at ~60% through the Dec 1-3 rebound, so the
+# recovery reached only half the book. Above the ceiling, idle cash parks in the
+# benchmark (SPY) until a name qualifies under the fund's own entry rules; a
+# qualified buy is then funded by selling the parked shares first. Advisory, like
+# every other flag here: nothing in the server enforces it.
+def cash_ceiling_lines(tv, cash, ceiling_pct, park, park_price, parked_value,
+                       min_ticket_pct=2.0, trading=True):
+    """Pure. The CASH CEILING block. ``parked_value`` is the market value of the
+    park ticker already held. Flags only when the excess over the ceiling is at
+    least ``min_ticket_pct`` of the fund, so a round never parks crumbs."""
+    if not tv or tv <= 0:
+        return ["CASH CEILING: fund value unavailable - skip the ceiling this round"]
+    cash_pct = 100.0 * cash / tv
+    excess = cash - tv * ceiling_pct / 100.0
+    out = []
+    if excess >= tv * min_ticket_pct / 100.0:
+        shares = int(excess // park_price) if park_price and park_price > 0 else 0
+        park_txt = ("park it in %s (~%d sh @ %.2f)" % (park, shares, park_price)) if shares \
+            else "park it in %s (quote unavailable - size from a fresh quote)" % park
+        out.append("CASH CEILING: cash %.1f%% is above CASH_CEILING_PCT %.0f by %s%s"
+                   % (cash_pct, ceiling_pct, money(excess),
+                      (" -> this round: put the excess into a name that passes your entry rules, or %s. "
+                       "Parking is not a view: it keeps idle cash in the benchmark." % park_txt) if trading
+                      else " -> plan to deploy or park it in the first trading round"))
+    else:
+        out.append("CASH CEILING: cash %.1f%% vs CASH_CEILING_PCT %.0f - nothing to park" % (cash_pct, ceiling_pct))
+    if parked_value > 0:
+        out.append("PARKED %s: %s (%.1f%% of fund) - fund a qualified buy by selling %s first, "
+                   "before cash; %s is exempt from CONCENTRATION_FLAG_PCT"
+                   % (park, money(parked_value), 100.0 * parked_value / tv, park, park))
+    return out
+
+
 def get(path, token=None, timeout=12):
     req = urllib.request.Request(BASE + path)
     if token:
@@ -190,6 +224,12 @@ def main():
                          "prints the PROFIT PROTECTION block on brief and wrap rounds")
     ap.add_argument("--group-flag", default="off",
                     help="GROUP_FLAG_PCT: flag a GROUP (lines 'GROUP name: T1 T2' in the memory file) at or above this pct of fund; off = disabled")
+    ap.add_argument("--cash-ceiling", default="off",
+                    help="CASH_CEILING_PCT: above this pct of fund in cash, flag the excess to deploy or park "
+                         "in --park; off = disabled")
+    ap.add_argument("--park", default="SPY", help="CASH_PARK_TICKER for --cash-ceiling (default SPY)")
+    ap.add_argument("--park-min", type=float, default=2.0,
+                    help="smallest excess over the ceiling, in pct of fund, worth parking")
     ap.add_argument("--scorecard", action="store_true",
                     help="print the DECISION SCORECARD (default: on Friday DAILY RETRO rounds only)")
     ap.add_argument("--ignore-gate", action="store_true",
@@ -309,6 +349,7 @@ def main():
          100.0 * day_pl / prev_tv if prev_tv else 0))
     if fills_note:
         w(fills_note)
+    spy = {}
     try:
         spy = get("/api/quote/SPY")
         pc = spy.get("previous_close") or 0
@@ -316,6 +357,12 @@ def main():
             w("SPY today: %.2f%%" % (100.0 * (spy["price"] - pc) / pc))
     except Exception:
         w("SPY today: unavailable")
+
+    try:
+        _ceil = float(a.cash_ceiling)
+    except (TypeError, ValueError):
+        _ceil = 0.0
+    park = a.park.strip().upper() if _ceil > 0 else None
 
     first = {}
     if a.dd_anchor in ("first_lot", "stricter"):
@@ -377,7 +424,7 @@ def main():
             else:
                 line += "  %9s  %8s" % ("n/a", "n/a")
         w(line)
-        if pct_fund >= a.conc:
+        if pct_fund >= a.conc and x["ticker"] != park:
             flags.append("%s is %.1f%% of fund (>= CONCENTRATION_FLAG_PCT %.0f) - written justification required"
                          % (x["ticker"], pct_fund, a.conc))
         if dd_pct <= -a.dd:
@@ -390,6 +437,18 @@ def main():
                 flags.append("%s is %.1f%% from %s (<= -DRAWDOWN_TRIGGER_PCT %.0f) - written reassessment required this round"
                              % (x["ticker"], dd_pct, dd_from, a.dd))
     w("RULE FLAGS: " + ("; ".join(flags) if flags else "none"))
+    if park:
+        try:
+            _held = next((x for x in pos if x["ticker"] == park), None)
+            _px = _held["price"] if _held else None
+            if not _px:
+                _px = (spy if park == "SPY" else get("/api/quote/" + urllib.parse.quote(park))).get("price")
+            for line in cash_ceiling_lines(tv, cash, _ceil, park, _px,
+                                           _held["market_value"] if _held else 0.0,
+                                           a.park_min, trading=rtype == "TRADING ROUND"):
+                w(line)
+        except Exception as e:
+            w("CASH CEILING: unavailable (%s) - read cash %% from the FUND line and apply the rule by hand" % str(e)[:60])
     # ---- GROUP exposure (GROUP_FLAG_PCT; dormant unless --group-flag > 0; 2026-10-18) -----
     # CONCENTRATION_FLAG_PCT sees single names only; the moves that hurt most were themes
     # (Rocket's AI-infra basket, Bold's semis). The fund declares its groups in the memory file

@@ -11,18 +11,18 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import Config, load_config
-from ..data.market import MARKET_TZ, MarketDataError, get_quote
+from ..data.market import MARKET_TZ, MarketDataError, close_price_on_or_before, get_quote
 from ..db.models import JournalEntry, PendingOrder, Portfolio, TradeSide
 from ..portfolio import service
 from .analyst import AIUnavailableError, build_snapshot
 from .summarizer import SKIPPED as NO_SUMMARY
-from .usage import RoundUsage
+from .usage import RoundUsage, usage_totals
 
 log = logging.getLogger("stock_agent.trader")
 
@@ -39,6 +39,9 @@ TRADER_SYSTEM = (
     "- Prefer a small number of well-reasoned trades over churning; HOLD is a "
     "valid and common answer.\n"
     "- Keep any single new position under ~20% of total portfolio value.\n"
+    "- Your benchmark is SPY buy-and-hold, after AI costs; the scoreboard in each "
+    "round shows where you stand. Holding SPY is a valid choice when no single "
+    "name clearly beats it.\n"
     "- Give a one-sentence rationale per decision.\n"
     "This is an educational simulation; there is no real money involved."
 )
@@ -206,27 +209,172 @@ def _market_context() -> str | None:
     return ("Market context: " + " · ".join(parts)) if parts else None
 
 
-def _fund_prompt(portfolio: Portfolio, watchlist: list[str]) -> str:
+# --------------------------------------------------------------------------- #
+# Scoreboard and recent rounds: where the fund stands, and what it last did
+# --------------------------------------------------------------------------- #
+RECENT_ROUNDS = 3
+
+
+def _pct(now: float | None, then: float | None) -> float | None:
+    if not now or not then or not math.isfinite(now) or not math.isfinite(then):
+        return None
+    return (now / then - 1) * 100
+
+
+def _vs(label: str, fund_pct: float | None, spy_pct: float | None) -> str:
+    if fund_pct is None:
+        return f"  {label}: fund return unavailable"
+    if spy_pct is None:
+        return f"  {label}: fund {fund_pct:+.2f}% · SPY unavailable"
+    return (f"  {label}: fund {fund_pct:+.2f}% · SPY {spy_pct:+.2f}% · "
+            f"vs SPY {fund_pct - spy_pct:+.2f} pts")
+
+
+def _spy_close_before(day: date) -> float | None:
+    """SPY's last close strictly before ``day``: the baseline for a window
+    that includes ``day``'s own move."""
+    try:
+        return close_price_on_or_before("SPY", day - timedelta(days=1))
+    except MarketDataError:
+        return None
+
+
+def _scoreboard_lines(
+    session: Session | None, portfolio: Portfolio, total: float | None, cash: float,
+    since: date | None,
+) -> list[str]:
+    """Total value, return vs SPY since inception and since ``since`` (the
+    hurdle window), and the AI cost logged in that window. Best-effort: a
+    missing price drops a comparison, never the round."""
+    from ..portfolio.performance import _portfolio_value_at
+
+    start = portfolio.initial_cash
+    lines = ["Fund scoreboard (benchmark: SPY buy-and-hold, after AI costs):"]
+    if total is None:
+        lines.append(f"  Total value unavailable (a held price is missing) · cash {cash:,.2f} USD"
+                     f" · started with {start:,.2f}")
+        return lines
+    lines.append(f"  Total value {total:,.2f} USD (cash {cash:,.2f}, "
+                 f"{cash / total * 100 if total else 0:.1f}%) · started with {start:,.2f}")
+    try:
+        spy_now = float(get_quote("SPY").price)
+    except Exception:
+        spy_now = None
+
+    created = portfolio.created_at
+    if created is not None:
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        born = created.astimezone(MARKET_TZ).date()
+        lines.append(_vs(f"Since inception {born}", _pct(total, start),
+                         _pct(spy_now, _spy_close_before(born))))
+
+    if since is not None:
+        prev = since - timedelta(days=1)
+        try:
+            then, _ = _portfolio_value_at(
+                portfolio, datetime.combine(prev, time.max, tzinfo=MARKET_TZ), prev)
+        except Exception:
+            then = None
+        lines.append(_vs(f"Since {since} (benchmark window, includes that day)",
+                         _pct(total, then), _pct(spy_now, _spy_close_before(since))))
+        if session is not None and portfolio.account is not None:
+            window_start = datetime.combine(since, time.min, tzinfo=MARKET_TZ)
+            cost = usage_totals(session, since=window_start.astimezone(timezone.utc),
+                                account_id=portfolio.account.id)
+            if cost["rounds"]:
+                usd = cost["est_usd"]
+                lines.append(
+                    f"  AI cost logged since {since}: ~${usd:,.2f} over {cost['ran']} decided "
+                    f"round(s) ({usd / start * 100 if start else 0:.3f}% of the starting "
+                    "value; rounds before usage logging carry no record"
+                    + (f", {cost['unpriced_rounds']} unpriced round(s) not counted"
+                       if cost["unpriced_rounds"] else "") + ")"
+                )
+    return lines
+
+
+def _recent_rounds_lines(session: Session | None, portfolio: Portfolio,
+                         n: int = RECENT_ROUNDS) -> list[str]:
+    """The fund's last ``n`` rounds that Claude decided (idle skips and failed
+    rounds left out), newest first: when, the summary, and what filled."""
+    if session is None or portfolio.account is None:
+        return []
+    rows = session.execute(
+        select(JournalEntry.created_at, JournalEntry.payload)
+        .where(JournalEntry.account_id == portfolio.account.id,
+               JournalEntry.kind == "ai_round")
+        .order_by(JournalEntry.created_at.desc(), JournalEntry.id.desc())
+        .limit(50)
+    ).all()
+    out: list[str] = []
+    for at, payload in rows:
+        payload = payload or {}
+        if payload.get("skipped") or (payload.get("usage") or {}).get("status") == "failed":
+            continue
+        ref = payload.get("idle_ref") or {}
+        if ref.get("portfolio_id") not in (None, portfolio.id):
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        acts = []
+        for d in payload.get("decisions") or []:
+            if d.get("action") == "HOLD" or not d.get("ticker"):
+                continue
+            state = (f"filled @ {d['price']:,.2f}" if d.get("executed") and d.get("price")
+                     else "queued" if d.get("queued")
+                     else "rejected" if d.get("error") else "not filled")
+            acts.append(f"{d['action']} {d.get('quantity', 0):g} {d['ticker']} {state}")
+        summary = " ".join(str(payload.get("summary") or "(no summary)").split())
+        if len(summary) > 280:
+            summary = summary[:277] + "..."
+        out.append(f"  {at.astimezone(MARKET_TZ):%Y-%m-%d %H:%M} ET: "
+                   f"{'; '.join(acts) or 'HOLD'}. {summary}")
+        if len(out) >= n:
+            break
+    if not out:
+        return []
+    return [f"Your last {len(out)} decided round(s), newest first:"] + out
+
+
+def _fund_prompt(
+    portfolio: Portfolio,
+    watchlist: list[str],
+    session: Session | None = None,
+    since: date | None = None,
+) -> str:
     cash = service.cash_balance(portfolio)
     positions = service.positions(portfolio)
     lines = [f"Available cash: {cash:,.2f} USD"]
     ctx = _market_context()
     if ctx:
         lines.append(ctx)
-    lines += ["", "Current positions:"]
+    pos_lines = ["", "Current positions:"]
     if not positions:
-        lines.append("  (none)")
+        pos_lines.append("  (none)")
     held = []
+    total: float | None = cash
     for pos in positions:
         held.append(pos.ticker)
         try:
             px = get_quote(pos.ticker).price
-            lines.append(
+            if px is None or not math.isfinite(px) or px <= 0:
+                raise MarketDataError(f"no usable price for {pos.ticker}")
+            if total is not None:
+                total += pos.quantity * px
+            pos_lines.append(
                 f"  {pos.ticker}: {pos.quantity:g} shares, avg cost {pos.avg_cost:,.2f}, "
                 f"now {px:,.2f} ({(px - pos.avg_cost) / pos.avg_cost * 100:+.1f}%)"
             )
         except MarketDataError:
-            lines.append(f"  {pos.ticker}: {pos.quantity:g} shares (price unavailable)")
+            total = None
+            pos_lines.append(f"  {pos.ticker}: {pos.quantity:g} shares (price unavailable)")
+
+    lines += [""] + _scoreboard_lines(session, portfolio, total, cash, since)
+    recent = _recent_rounds_lines(session, portfolio)
+    if recent:
+        lines += [""] + recent
+    lines += pos_lines
 
     lines += ["", "Market snapshots (held + watchlist):"]
     for ticker in dict.fromkeys(held + watchlist):  # ordered de-dup
@@ -416,7 +564,11 @@ def run_ai_trader(
     except ImportError as exc:  # pragma: no cover
         raise AIUnavailableError("anthropic SDK not installed. Run: pip install -e .") from exc
 
-    watchlist = [t.strip().upper() for t in (watchlist or DEFAULT_WATCHLIST) if t.strip()]
+    watchlist = [
+        t.strip().upper()
+        for t in (watchlist or config.ai_watchlist or DEFAULT_WATCHLIST)
+        if t.strip()
+    ]
     held = [p.ticker for p in service.positions(portfolio)]
     research_tickers = list(dict.fromkeys(held + watchlist))
     started = _now()
@@ -439,7 +591,7 @@ def run_ai_trader(
         research = _research_news(client, config, research_tickers, usage)
 
         # Phase 2: structured decisions grounded in state + snapshots + research.
-        prompt = _fund_prompt(portfolio, watchlist)
+        prompt = _fund_prompt(portfolio, watchlist, session, config.ai_benchmark_since)
         for extra, label in ((research, "Current market research (web search)"),
                              (headlines, None)):
             if extra:
