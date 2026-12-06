@@ -43,7 +43,17 @@ METRICS = os.path.join(OPS, "change_metrics")
 DAILY = os.path.join(METRICS, "daily.jsonl")
 LATEST = os.path.join(METRICS, "latest.json")  # what /api/changes and the Five-Fund Board read
 PIN_FILE = os.path.join(REPO, ".day_baseline.json")
-TO = "ffx1060@gmail.com"
+# The digest's recipient lives in notify_config.json (gitignored, beside this
+# file) as "email_en", like every other address, so none is baked into source.
+def _recipient() -> str:
+    try:
+        with open(os.path.join(OPS, "notify_config.json")) as f:
+            return json.load(f).get("email_en", "")
+    except Exception:
+        return ""
+
+
+TO = _recipient()
 TASK = {"ai": "ai-trading", "bold": "ai-trading-bold", "cruise": "ai-trading-cruise",
         "rocket": "ai-trading-rocket", "steady": "ai-trading-steady"}
 SINCE = "2026-08-27"  # common inception of the four newer funds; "before" never reaches further back

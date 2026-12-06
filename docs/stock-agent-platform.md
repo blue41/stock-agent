@@ -61,7 +61,7 @@ All platform calls go through AppleScript → `do shell script`. **AppleScript q
 
 - **09:35 (open) round only:** market-open note + smart-money scan (ARK → congressional → 13F) + IPO/new-listing check.
 - **15:30/15:35 (close) round only:** end-of-day summary — fund value, day P/L, vs SPY.
-- **All rounds:** rule check; trade only if a pre-committed rule fires or on genuinely major new info; journal every trade the same round; email Ian at ffx1060@gmail.com only on rounds with ≥1 trade.
+- **All rounds:** rule check; trade only if a pre-committed rule fires or on genuinely major new info; journal every trade the same round; email Ian (the `email_en` address in `ops/notify_config.json`) only on rounds with ≥1 trade.
 - **Do not journal on a no-trade, no-rule-change round.** 13 rounds/day must not spam the journal.
 
 ---
