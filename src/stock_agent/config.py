@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import date, datetime, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -57,6 +57,14 @@ class Config:
     ai_research_model: str = DEFAULT_RESEARCH_MODEL
     # Idle-round skip threshold for the built-in auto-trade loop; 0 = never skip.
     ai_idle_skip_pct: float = DEFAULT_IDLE_SKIP_PCT
+    # The AI trader's watchlist (STOCK_AGENT_AI_WATCHLIST, comma-separated).
+    # None = trader.DEFAULT_WATCHLIST. Each ticker adds a 120-day snapshot to
+    # the decision prompt and a name to the research call, so it costs tokens.
+    ai_watchlist: tuple[str, ...] | None = None
+    # Start of the benchmark window the trader's scoreboard reports
+    # (STOCK_AGENT_AI_BENCHMARK_SINCE, YYYY-MM-DD), e.g. a hurdle's start date.
+    # The window includes that day's move. None = since inception only.
+    ai_benchmark_since: date | None = None
 
     @property
     def db_url(self) -> str:
@@ -115,6 +123,20 @@ def _parse_idle_skip_pct(raw: str) -> float:
     return max(value, 0.0)
 
 
+def _parse_watchlist(raw: str) -> tuple[str, ...] | None:
+    """'aapl, msft NVDA' → ('AAPL', 'MSFT', 'NVDA'); blank → None (default list)."""
+    tickers = [t.strip().upper() for t in raw.replace(",", " ").split()]
+    return tuple(dict.fromkeys(t for t in tickers if t)) or None
+
+
+def _parse_date(raw: str) -> date | None:
+    """'2026-11-05' → date; blank or unreadable → None."""
+    try:
+        return date.fromisoformat(raw.strip()) if raw.strip() else None
+    except ValueError:
+        return None
+
+
 def load_config() -> Config:
     return Config(
         anthropic_api_key=os.getenv("ANTHROPIC_API_KEY") or None,
@@ -130,4 +152,6 @@ def load_config() -> Config:
         ai_fund=os.getenv("STOCK_AGENT_AI_FUND") or None,
         ai_research_model=os.getenv("STOCK_AGENT_AI_RESEARCH_MODEL") or DEFAULT_RESEARCH_MODEL,
         ai_idle_skip_pct=_parse_idle_skip_pct(os.getenv("STOCK_AGENT_AI_IDLE_SKIP_PCT", "")),
+        ai_watchlist=_parse_watchlist(os.getenv("STOCK_AGENT_AI_WATCHLIST", "")),
+        ai_benchmark_since=_parse_date(os.getenv("STOCK_AGENT_AI_BENCHMARK_SINCE", "")),
     )

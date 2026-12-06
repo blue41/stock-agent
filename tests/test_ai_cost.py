@@ -100,7 +100,7 @@ def fund(session):
 def world(monkeypatch):
     """Mutable market, clock, headlines and client the trader sees."""
     w = NS(prices={"TSLA": 100.0, "AAPL": 200.0, "SPY": 600.0}, now=OPEN,
-           headlines=None, client=FakeClient(), as_of=None)
+           headlines=None, client=FakeClient(), as_of=None, closes={})
 
     def quote(t):
         if t not in w.prices:
@@ -112,6 +112,7 @@ def world(monkeypatch):
                         lambda t, **kw: NS(to_prompt=lambda: f"Ticker: {t}"))
     monkeypatch.setattr(trader, "_brightdata_headlines", lambda tickers: w.headlines)
     monkeypatch.setattr(trader, "_now", lambda: w.now)
+    monkeypatch.setattr(trader, "close_price_on_or_before", lambda t, d: w.closes.get(t))
     monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: w.client)
     return w
 
@@ -367,3 +368,93 @@ def test_failed_round_keeps_its_cost_and_is_not_a_reference(session, fund, world
     world.now = LATER
     world.client.decision_text = json.dumps({"decisions": [], "summary": "ok"})
     assert "skipped" not in _round(session, fund)
+
+
+# --------------------------------------------------------------------------- #
+# Decision prompt: scoreboard vs SPY, recent rounds, configurable watchlist
+# --------------------------------------------------------------------------- #
+def _decision_prompt(world, i=-1) -> str:
+    return world.client.decision[i]["messages"][0]["content"]
+
+
+def test_prompt_carries_total_value_and_return_vs_spy_since_inception(session, fund, world):
+    world.prices["TSLA"] = 120.0          # 5 x 120 + 9,500 cash = 10,100: +1.00%
+    world.closes["SPY"] = 500.0           # SPY 600 now: +20.00%
+    _round(session, fund, skip_idle=False)
+    prompt = _decision_prompt(world)
+    assert "Total value 10,100.00 USD (cash 9,500.00, 94.1%) · started with 10,000.00" in prompt
+    assert "fund +1.00% · SPY +20.00% · vs SPY -19.00 pts" in prompt
+
+
+def test_missing_held_price_drops_the_comparison_not_the_round(session, fund, world):
+    del world.prices["TSLA"]
+    _round(session, fund, skip_idle=False)
+    prompt = _decision_prompt(world)
+    assert "Total value unavailable" in prompt
+    assert "vs SPY" not in prompt
+
+
+def test_benchmark_window_return_and_logged_ai_cost(session, fund, world, monkeypatch):
+    from datetime import date
+
+    from stock_agent.portfolio import performance
+
+    monkeypatch.setattr(performance, "close_price_on_or_before", lambda t, d: None)
+    world.closes["SPY"] = 600.0
+    cfg = _cfg(ai_benchmark_since=date(2026, 11, 5))
+    _round(session, fund, skip_idle=False, config=cfg)
+    first = _decision_prompt(world)
+    assert "Since 2026-11-05 (benchmark window, includes that day)" in first
+    assert "AI cost logged" not in first  # nothing logged before this round
+
+    world.now = LATER
+    _round(session, fund, skip_idle=False, config=cfg)
+    second = _decision_prompt(world)
+    cost = usage_mod.usage_totals(session)["est_usd"]
+    first_round_cost = _entries(session, fund)[0].payload["usage"]["est_usd"]
+    assert f"AI cost logged since 2026-11-05: ~${first_round_cost:,.2f} over 1 decided round(s)" in second
+    assert cost > first_round_cost
+
+
+def test_prompt_lists_recent_decided_rounds_not_idle_skips(session, fund, world, monkeypatch):
+    monkeypatch.setattr(service, "place_order", lambda *a, **kw: NS(price=200.0))
+    world.client.decision_text = json.dumps({
+        "decisions": [{"action": "BUY", "ticker": "AAPL", "quantity": 2, "rationale": "r"}],
+        "summary": "Bought some AAPL.",
+    })
+    _round(session, fund)                             # decided, buys AAPL
+    world.now = LATER
+    assert _round(session, fund).get("skipped")       # idle skip: not a decided round
+    world.client.decision_text = json.dumps({"decisions": [], "summary": "Holding."})
+    _round(session, fund, skip_idle=False)
+    _round(session, fund, skip_idle=False)
+    prompt = _decision_prompt(world)
+    assert "Your last 2 decided round(s), newest first:" in prompt
+    assert "BUY 2 AAPL filled @ 200.00. Bought some AAPL." in prompt
+    assert "HOLD. Holding." in prompt
+    assert "Idle round" not in prompt and "Skipped" not in prompt
+
+
+def test_watchlist_comes_from_config_unless_the_caller_names_one(session, fund, world):
+    world.prices["MSFT"] = 400.0
+    trader.run_ai_trader(session, fund, config=_cfg(ai_watchlist=("MSFT",)))
+    assert "MSFT" in world.client.research[-1]["messages"][0]["content"]
+    assert "Ticker: MSFT" in _decision_prompt(world)
+    assert "Ticker: NVDA" not in _decision_prompt(world)
+    _round(session, fund, skip_idle=False, config=_cfg(ai_watchlist=("MSFT",)))
+    assert "Ticker: MSFT" not in _decision_prompt(world)  # explicit ["AAPL", "SPY"] wins
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", None), ("  ", None), ("aapl, msft NVDA,,aapl", ("AAPL", "MSFT", "NVDA")),
+])
+def test_watchlist_setting(monkeypatch, raw, expected):
+    monkeypatch.setenv("STOCK_AGENT_AI_WATCHLIST", raw)
+    assert config_mod.load_config().ai_watchlist == expected
+
+
+@pytest.mark.parametrize("raw,expected", [("", None), ("2026-11-05", "2026-11-05"), ("Nov 5", None)])
+def test_benchmark_since_setting(monkeypatch, raw, expected):
+    monkeypatch.setenv("STOCK_AGENT_AI_BENCHMARK_SINCE", raw)
+    got = config_mod.load_config().ai_benchmark_since
+    assert (got.isoformat() if got else None) == expected
