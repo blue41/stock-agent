@@ -20,7 +20,7 @@ except Exception:  # pragma: no cover - best effort
 DEFAULT_MODEL = "claude-sonnet-5"
 # The AI trader's web-search research call (STOCK_AGENT_AI_RESEARCH_MODEL);
 # its trade decision uses STOCK_AGENT_MODEL.
-DEFAULT_RESEARCH_MODEL = "claude-sonnet-5"
+DEFAULT_RESEARCH_MODEL = "claude-sonnet-5-5"
 # Auto-trade rounds are skipped unless a price moved more than this (percent).
 DEFAULT_IDLE_SKIP_PCT = 2.0
 

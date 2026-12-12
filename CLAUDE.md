@@ -166,7 +166,7 @@ through `POST /api/trade` with the per-account token.
 built-in auto-trade) · `STOCK_AGENT_AI_FUND` (which AI fund that loop trades —
 scorecard key, account name or portfolio name; unset = the default AI fund,
 unresolvable = loop stays off) · `STOCK_AGENT_AI_MARKET_HOURS_ONLY` ·
-`STOCK_AGENT_AI_RESEARCH_MODEL` (default `claude-sonnet-5`) ·
+`STOCK_AGENT_AI_RESEARCH_MODEL` (default `claude-sonnet-5-5`) ·
 `STOCK_AGENT_AI_IDLE_SKIP_PCT` (default 2, 0 = never skip) ·
 `STOCK_AGENT_AI_PANEL` · `FINNHUB_API_KEY` (real-time US quotes + stream) ·
 `BRIGHTDATA_API_TOKEN`/`BRIGHTDATA_SERP_ZONE` (extra news source — unverified

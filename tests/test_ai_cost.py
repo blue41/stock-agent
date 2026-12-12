@@ -284,9 +284,9 @@ def test_research_uses_its_own_model_and_decision_uses_config_model(session, fun
 def test_research_model_setting_and_default(monkeypatch):
     monkeypatch.delenv("STOCK_AGENT_AI_RESEARCH_MODEL", raising=False)
     monkeypatch.setenv("STOCK_AGENT_MODEL", "claude-opus-5-5")
-    assert config_mod.load_config().ai_research_model == "claude-sonnet-5"
-    monkeypatch.setenv("STOCK_AGENT_AI_RESEARCH_MODEL", "claude-sonnet-5-5")
     assert config_mod.load_config().ai_research_model == "claude-sonnet-5-5"
+    monkeypatch.setenv("STOCK_AGENT_AI_RESEARCH_MODEL", "claude-sonnet-5")
+    assert config_mod.load_config().ai_research_model == "claude-sonnet-5"
 
 
 @pytest.mark.parametrize("oauth", [False, True])
@@ -318,14 +318,14 @@ def test_round_usage_sums_every_call_and_prices_it(session, fund, world):
     record = _round(session, fund)["usage"]
 
     assert record["status"] == "ran"
-    assert record["models"] == ["claude-sonnet-5", "claude-opus-5-5"]
+    assert record["models"] == ["claude-sonnet-5-5", "claude-opus-5-5"]
     assert [c["phase"] for c in record["calls"]] == ["research", "research", "decision"]
     assert record["input_tokens"] == 6_000
     assert record["output_tokens"] == 600
     assert record["cache_read_input_tokens"] == 500
     assert record["cache_creation_input_tokens"] == 300
     assert record["web_search_requests"] == 3
-    research = (3_000 * 2 + 100 * 10 + 500 * 0.20 + 100 * 2.50 + 200 * 4) / 1e6 + 3 * 0.01
+    research = (3_000 * 2 + 100 * 10 + 500 * 0.10 + 100 * 2.50 + 200 * 4) / 1e6 + 3 * 0.01
     decision = (3_000 * 4 + 500 * 20) / 1e6
     assert record["est_usd"] == pytest.approx(research + decision)
     assert _entries(session, fund)[-1].payload["usage"] == record
