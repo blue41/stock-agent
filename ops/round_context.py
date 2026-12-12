@@ -85,6 +85,21 @@ def round_type(minutes, brief_done, wrap_done, retro_done, close_min):
     return "SKIP (retro window not yet reached)"
 
 
+# The DAILY RETRO reviews the whole day, so it reads further back than a trading
+# round. The prompts call with --journal 10 before they know the round type, so
+# raise to these floors once round_type() says RETRO (a higher value passed wins).
+RETRO_JOURNAL = 30
+RETRO_TLDR = 12
+
+
+def retro_limits(rtype, journal, tldr):
+    """Pure. (journal, tldr) limits for this round: raised to the retro floors on a
+    DAILY RETRO round, unchanged otherwise."""
+    if rtype == "DAILY RETRO":
+        return max(journal, RETRO_JOURNAL), max(tldr, RETRO_TLDR)
+    return journal, tldr
+
+
 def et_day(iso):
     """ET calendar day of a UTC ISO timestamp (trade/journal rows)."""
     try:
@@ -261,6 +276,19 @@ def main():
         w("GATE: EARLY CLOSE TODAY - the session ends 13:00 ET. Do not trade after it; "
           "the wrap is due from 13:00 and the retro from 13:30.")
     rtype = round_type(minutes, brief_done, wrap_done, retro_done, close_min)
+    journal_limit, a.tldr = retro_limits(rtype, a.journal, a.tldr)
+    if journal_limit > a.journal:
+        # Re-read deeper for the retro; the round type above stays as decided.
+        try:
+            q = urllib.parse.urlencode({"account": account, "limit": journal_limit})
+            entries = get("/api/journal?" + q, token)
+            a.journal = journal_limit
+            notes = [e for e in entries if (e.get("kind") or "") != "trade"]
+            todays = [e for e in entries if (e.get("at") or "").startswith(date_s)]
+            titles_today = " | ".join((e.get("title") or "")[:60] for e in todays) or "(none yet)"
+        except Exception as e:
+            w("JOURNAL: retro re-read at limit %d failed (%s) - using the first %d entries"
+              % (journal_limit, str(e)[:80], a.journal))
     w("GATE: ROUND TYPE = %s%s" % (rtype, "  [TEST MODE - market is actually closed]" if closed else ""))
     w("POSTED TODAY: brief=%s wrap=%s retro=%s" % (brief_done, wrap_done, retro_done))
     w("TODAYS ENTRY TITLES: %s" % titles_today)
